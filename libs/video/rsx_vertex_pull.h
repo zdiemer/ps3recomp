@@ -17,10 +17,13 @@ typedef struct rsx_vertex_pull_payload {
 } rsx_vertex_pull_payload;
 
 /* plan must have been prepared for these exact references. For frequency <=1,
- * prepare validates each mapped span using their masked min/max indices. */
-static int rsx_vertex_pull_pack(rsx_vertex_pull_payload* out,
+ * prepare validates each mapped span using their masked min/max indices.
+ * A packet that fits in target_capacity bytes is written to target instead of
+ * out->data, and *direct is set. Every byte goes out once in address order
+ * and none is read back, so target may be write-combined upload memory. */
+static int rsx_vertex_pull_pack_to(rsx_vertex_pull_payload* out,
     const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
-    u32 count, u32 limit)
+    u32 count, u32 limit, u8* target, u32 target_capacity, int* direct)
 {
     struct range { uintptr_t first, end; u32 offset; } ranges[16];
     u32 n=0;
@@ -54,18 +57,17 @@ static int rsx_vertex_pull_pack(rsx_vertex_pull_payload* out,
         bytes=(bytes+ranges[i].end-ranges[i].first+4+15)&~15ull;
     }
     if (bytes>limit) return 0;
-    if (out->capacity<bytes) {
-        u8* data=(u8*)realloc(out->data,(size_t)bytes);
-        if (!data) return 0;
-        out->data=data; out->capacity=(u32)bytes;
+    u8* packet=target;
+    if (!target || bytes>target_capacity) {
+        if (out->capacity<bytes) {
+            u8* data=(u8*)realloc(out->data,(size_t)bytes);
+            if (!data) return 0;
+            out->data=data; out->capacity=(u32)bytes;
+        }
+        packet=out->data;
     }
-    memset(out->data,0,RSX_PULL_REFS);
-    memcpy(out->data+RSX_PULL_REFS,refs,(size_t)count*8);
-    for (u32 i=0;i<merged;++i) {
-        const size_t size=ranges[i].end-ranges[i].first;
-        memcpy(out->data+ranges[i].offset,(const void*)ranges[i].first,size);
-        memset(out->data+ranges[i].offset+size,0,4);
-    }
+    u8 header[RSX_PULL_REFS];
+    memset(header,0,sizeof header);
     for (u32 slot=0;slot<plan->layout.count;++slot) {
         const u32 attr=plan->layout.attrs[slot];
         const rsx_vertex_fetch_attr* f=&plan->attr[attr];
@@ -79,10 +81,25 @@ static int rsx_vertex_pull_pack(rsx_vertex_pull_payload* out,
             record[1]=f->stride; record[2]=f->stable_first;
             record[3]=f->desc.type; record[4]=f->desc.size;
         }
-        memcpy(out->data+attr*RSX_PULL_RECORD,record,sizeof(record));
+        memcpy(header+attr*RSX_PULL_RECORD,record,sizeof(record));
+    }
+    memcpy(packet,header,RSX_PULL_REFS);
+    memcpy(packet+RSX_PULL_REFS,refs,(size_t)count*8);
+    for (u32 i=0;i<merged;++i) {
+        const size_t size=ranges[i].end-ranges[i].first;
+        memcpy(packet+ranges[i].offset,(const void*)ranges[i].first,size);
+        memset(packet+ranges[i].offset+size,0,4);
     }
     out->bytes=(u32)bytes;
+    if (direct) *direct=packet==target;
     return 1;
+}
+
+static int rsx_vertex_pull_pack(rsx_vertex_pull_payload* out,
+    const rsx_vertex_fetch_plan* plan, const rsx_vertex_ref* refs,
+    u32 count, u32 limit)
+{
+    return rsx_vertex_pull_pack_to(out,plan,refs,count,limit,NULL,0,NULL);
 }
 
 /* Shared by the real vertex shader and GPU decoder readback tests. Explicit

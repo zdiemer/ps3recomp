@@ -7214,6 +7214,10 @@ static void ld_vp_cached_info(const u8* code, u32 bytes, rsx_vp_program_info* ou
 
 static rsx_vertex_pull_payload g_ld_pull_payload;
 static int g_ld_pull_active, g_ld_pull_enabled=-1;
+/* Nonzero when this draw's packet was packed straight into the vertex ring at
+ * g_ld_pull_direct_at, which was then the ring's next free byte. */
+static int g_ld_pull_direct;
+static u8* g_ld_pull_direct_at;
 static u64 g_ld_pull_draws, g_ld_pull_vertices, g_ld_pull_bytes, g_ld_pull_bypasses;
 static void ld_pull_summary(void);
 static void ld_pull_update(void)
@@ -8490,7 +8494,10 @@ static void fetch_batches_hoisted(
 #endif
     if (packed_payload) {
         if (g_ld_pull_enabled>0 && ld_vertex_mask_signature() && !ld_geometry_cache_enabled() &&
-            rsx_vertex_pull_pack(&g_ld_pull_payload,&dc.fetch_plan,dc.refs,dc.n_refs,VERT_BUFFER_SIZE)) {
+            rsx_vertex_pull_pack_to(&g_ld_pull_payload,&dc.fetch_plan,dc.refs,dc.n_refs,VERT_BUFFER_SIZE,
+                g.vb_mapped && g.vb_used<VERT_BUFFER_SIZE ? g.vb_mapped+g.vb_used : NULL,
+                VERT_BUFFER_SIZE-g.vb_used,&g_ld_pull_direct)) {
+            g_ld_pull_direct_at=g_ld_pull_direct ? g.vb_mapped+g.vb_used : NULL;
             g_ld_pull_active=1; dc.n_verts=dc.n_refs;
             ++g_ld_pull_draws; g_ld_pull_vertices+=dc.n_refs; g_ld_pull_bytes+=g_ld_pull_payload.bytes;
 #if defined(YZ_PERF_PROFILE)
@@ -10407,7 +10414,7 @@ static void write_topology_indices(u32 prim, u32* indices)
 static void sink_end_impl(void* user, const rsx_dispatch* r,
                           ld_slow_draw_scope* slow_draw)
 {
-    g_ld_pull_active=0;
+    g_ld_pull_active=0; g_ld_pull_direct=0;
     (void)user; (void)r;
     if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
     if (!dc.n_packets) { g_ld_stats.groups_empty++; return; }
@@ -10511,7 +10518,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r,
     const u32 vertex_stride =
         ld_vertex_compact_payload() ? used_layout.stride : VERT_STRIDE;
     const u32 uploaded_vertices = indexed ? dc.n_verts : n_tri;
-    const void* vertex_data = g_ld_pull_active ? (const void*)g_ld_pull_payload.data : ld_vertex_compact_payload()
+    const void* vertex_data = g_ld_pull_active ?
+        (g_ld_pull_direct ? (const void*)g_ld_pull_direct_at : (const void*)g_ld_pull_payload.data) : ld_vertex_compact_payload()
         ? (const void*)dc.compact_verts : (const void*)dc.verts;
     const u64 draw_vb_bytes = g_ld_pull_active ? g_ld_pull_payload.bytes : (u64)uploaded_vertices * vertex_stride;
     const u64 draw_ib_bytes = indexed ? (u64)n_tri * sizeof(u32) : 0;
@@ -10520,6 +10528,22 @@ static void sink_end_impl(void* user, const rsx_dispatch* r,
         live_draw_csv_emit(prim, n_tri, "drop_vbring_oversize");
         g_ld_stats.group_drop_ring++;
         return;
+    }
+    /* A packet packed into the ring must move with a ring recycle. Stage it in
+     * CPU memory first; this reads upload memory, but only on a recycle. */
+    if (g_ld_pull_direct &&
+        ((u64)g.vb_used + draw_vb_bytes > vb_capacity ||
+         (u64)g.ib_used + draw_ib_bytes > INDEX_BUFFER_SIZE ||
+         g_ld_pull_direct_at != g.vb_mapped + g.vb_used)) {
+        if (g_ld_pull_payload.capacity < draw_vb_bytes) {
+            u8* data = (u8*)realloc(g_ld_pull_payload.data, (size_t)draw_vb_bytes);
+            if (!data) { g_ld_stats.group_drop_ring++; return; }
+            g_ld_pull_payload.data = data;
+            g_ld_pull_payload.capacity = (u32)draw_vb_bytes;
+        }
+        memcpy(g_ld_pull_payload.data, g_ld_pull_direct_at, (size_t)draw_vb_bytes);
+        vertex_data = g_ld_pull_payload.data;
+        g_ld_pull_direct = 0;
     }
     if ((u64)g.vb_used + draw_vb_bytes > vb_capacity ||
         (u64)g.ib_used + draw_ib_bytes > INDEX_BUFFER_SIZE) {
@@ -10539,7 +10563,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r,
         g.srv_ring_used = 0;
         g.smp_ring_used = 0;
     }
-    if (draw_vb_bytes)
+    if (draw_vb_bytes && !g_ld_pull_direct)
         memcpy(
             g.vb_mapped + g.vb_used, vertex_data,
             (size_t)draw_vb_bytes);
