@@ -25,7 +25,9 @@ extern "C" {
  * retained as host-order IEEE-754 bit patterns so signed zero, infinities,
  * NaNs, and NaN payloads survive the guest-word conversion exactly. One slot
  * is consumed per instruction that references CONST; multiple CONST operands
- * in that instruction share the slot, matching the RSX encoding. */
+ * in that instruction share the slot, matching the RSX encoding. Collectors
+ * write count and values[0..count) only; later rows keep whatever they held
+ * (zeroing the whole block cost 32 KB of stores per draw). */
 typedef struct rsx_fp_constant_block {
     u32 count;
     u32 values[RSX_FP_MAX_INLINE_CONSTANTS][4];

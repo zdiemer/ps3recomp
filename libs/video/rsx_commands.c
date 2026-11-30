@@ -328,11 +328,17 @@ static int process_vertex_attrib_method(rsx_state* state, u32 method, u32 data)
     return -1;
 }
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#define RSX_NOINLINE __declspec(noinline)
+#else
+#define RSX_NOINLINE __attribute__((noinline))
+#endif
+
 /* ---------------------------------------------------------------------------
  * Main method dispatch
  * -----------------------------------------------------------------------*/
 
-int rsx_process_method(rsx_state* state, u32 method, u32 data)
+static RSX_NOINLINE int rsx_process_method_general(rsx_state* state, u32 method, u32 data)
 {
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
      * The fixed 250 was spent entirely on boot-time setup, so the methods around
@@ -836,6 +842,39 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 #endif
 
     return -1;
+}
+
+/* Transform constants are most of a frame's methods (Haze: ~34K words a
+ * frame against ~1.4K draws). Storing them here keeps them off the general
+ * dispatcher, whose prologue saves eight registers and five XMM registers on
+ * every call. This is the general dispatcher's constant case without its
+ * diagnostics; with any of their variables set, every method takes the
+ * general path. No other method overlaps the 0x1F00..0x1F7C window. */
+int rsx_process_method(rsx_state* state, u32 method, u32 data)
+{
+    static int general_only = -1;
+    if (general_only < 0)
+        general_only = getenv("RSX_TRACE") || getenv("TCONST_DBG") || getenv("SEQ_DBG");
+    if (general_only ||
+        method < NV4097_SET_TRANSFORM_CONSTANT ||
+        method >= NV4097_SET_TRANSFORM_CONSTANT + NV4097_SET_TRANSFORM_CONSTANT_DWORDS * 4)
+        return rsx_process_method_general(state, method, data);
+    const u32 reg_offset = (method - NV4097_SET_TRANSFORM_CONSTANT) / 4;
+    const u32 slot = state->transform_constant_load + (reg_offset >> 2);
+    if (slot < RSX_MAX_VERTEX_CONSTANTS) {
+        float f;
+        memcpy(&f, &data, 4);
+        state->vertex_constants[slot][reg_offset & 3] = f;
+        if (!state->vertex_constants_dirty) {
+            state->vertex_constants_lo = slot;
+            state->vertex_constants_hi = slot;
+            state->vertex_constants_dirty = 1;
+        } else {
+            if (slot < state->vertex_constants_lo) state->vertex_constants_lo = slot;
+            if (slot > state->vertex_constants_hi) state->vertex_constants_hi = slot;
+        }
+    }
+    return 0;
 }
 
 /* ---------------------------------------------------------------------------

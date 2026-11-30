@@ -54,6 +54,8 @@ void rsx_live_draw_set_display_buffer(
 { (void)b; (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_live_draw_method(u32 m, u32 a) { (void)m; (void)a; }
 void rsx_live_draw_vp_burst_32(const u32 words[32]) { (void)words; }
+void rsx_live_draw_fifo_begin(void) {}
+void rsx_live_draw_fifo_end(void) {}
 void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
 void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
 { (void)d; (void)o; (void)v; }
@@ -1953,6 +1955,12 @@ static void ld_movement_camera_snapshot(LONG phase)
 static SRWLOCK g_ld_access_lock = SRWLOCK_INIT;
 static volatile LONG g_ld_guest_active = 0;
 static volatile LONG g_ld_host_waiting = 0;
+/* Within one FIFO drain the consumer keeps its guest-active count between
+ * methods instead of paying two locked operations per method. A host that
+ * raises host_waiting still waits for the count to reach zero; the consumer
+ * sees the flag at its next method and releases, and every drain releases
+ * before it returns, so the host never waits on an idle consumer. */
+static __declspec(thread) int t_ld_fifo_drain, t_ld_guest_held;
 
 static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes)
 {
@@ -1960,6 +1968,22 @@ static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes)
     return g.guest_ptr(g.guest_user, location, offset, min_bytes);
 }
 static u64 fnv1a(const void* data, u32 n, u64 h);
+/* For keys that live only in memory for this process (hash buckets, crash
+ * breadcrumbs), never for anything persisted or compared with an fnv1a
+ * value: eight bytes per multiply where fnv1a takes one. */
+static u64 ld_key_hash(const void* data, u32 n, u64 h)
+{
+    const u8* p = (const u8*)data;
+    for (; n >= 8; p += 8, n -= 8) {
+        u64 w; memcpy(&w, p, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+    }
+    if (n) {
+        u64 w = 0; memcpy(&w, p, n);
+        h = (h ^ w ^ (u64)n << 56) * 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+    }
+    return h;
+}
 static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface);
 static u64 live_legacy_pso_key(void);
 static void ld_vertex_diag_emit(const char* reason, int dump_surface);
@@ -4135,7 +4159,7 @@ static u32 texture_cache_bucket(const rsx_dsp_texture* t)
     const u32 key[] = {t->location, t->offset, t->format, t->width, t->height,
                        t->pitch, t->remap & 0xFFFFu, t->cubemap,
                        t->mipmaps, t->dimension};
-    return (u32)fnv1a(key, sizeof(key), 1469598103934665603ull) & (TEXTURE_BUCKETS - 1u);
+    return (u32)ld_key_hash(key, sizeof(key), 1469598103934665603ull) & (TEXTURE_BUCKETS - 1u);
 }
 
 static u32 texture_cache_find(const rsx_dsp_texture* t, u32 bucket)
@@ -11321,12 +11345,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r,
     if (vtex_mask)
         vtex_table = srv_table(vtex_slots);
     u64 descriptor_signature =
-        fnv1a(slots, sizeof(slots), 1469598103934665603ull);
+        ld_key_hash(slots, sizeof(slots), 1469598103934665603ull);
     descriptor_signature =
-        fnv1a(smp_slots, sizeof(smp_slots), descriptor_signature);
+        ld_key_hash(smp_slots, sizeof(smp_slots), descriptor_signature);
     if (vtex_mask)
         descriptor_signature =
-            fnv1a(vtex_slots, sizeof(vtex_slots), descriptor_signature);
+            ld_key_hash(vtex_slots, sizeof(vtex_slots), descriptor_signature);
 
     const float W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
     const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
@@ -12282,6 +12306,40 @@ void rsx_live_draw_set_display_buffer(
             buffer_id, location, offset, pitch, width, height);
 }
 
+/* Returns 1 while this thread holds the guest-active count with no host
+ * waiting and movie mode off: a method may then dispatch directly. Returns 0
+ * holding nothing; the caller takes the ordinary per-method path. */
+static int ld_guest_hold(void)
+{
+    if (t_ld_guest_held) {
+        if (!g_ld_movie_mode && !g_ld_host_waiting) return 1;
+        t_ld_guest_held = 0;
+        InterlockedDecrement(&g_ld_guest_active);
+        return 0;
+    }
+    if (!t_ld_fifo_drain || g_ld_movie_mode || g_ld_host_waiting) return 0;
+    /* The same handshake as one method: the locked increment orders the
+     * count's store before the host_waiting load. */
+    InterlockedIncrement(&g_ld_guest_active);
+    if (!g_ld_movie_mode && !g_ld_host_waiting) {
+        t_ld_guest_held = 1;
+        return 1;
+    }
+    InterlockedDecrement(&g_ld_guest_active);
+    return 0;
+}
+
+void rsx_live_draw_fifo_begin(void) { t_ld_fifo_drain = 1; }
+
+void rsx_live_draw_fifo_end(void)
+{
+    t_ld_fifo_drain = 0;
+    if (t_ld_guest_held) {
+        t_ld_guest_held = 0;
+        InterlockedDecrement(&g_ld_guest_active);
+    }
+}
+
 void rsx_live_draw_method(u32 method, u32 arg)
 {
     /* Bounded ingress trace for the a010 live-vs-capture comparison.  Keep the
@@ -12314,6 +12372,11 @@ void rsx_live_draw_method(u32 method, u32 arg)
     const int composite = ld_movie_composite_ui_enabled();
     const int serialized = composite || g_ld_debug_layer_enabled;
     if (serialized) {
+        if (ld_guest_hold()) {
+            if (g.ready)
+                rsx_dispatch_method(&g.rsx, method, arg);
+            return;
+        }
         for (;;) {
             if (g_ld_movie_mode || g_ld_host_waiting) {
                 while (g_ld_host_waiting)
@@ -12367,6 +12430,12 @@ void rsx_live_draw_vp_burst_32(const u32 words[32])
      * VP instruction words, so it can update the 32-word burst in one call. */
     if (ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled ||
         g_ld_movie_mode) {
+        /* Under a held drain count no host can interleave between words. */
+        if ((ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled) &&
+            ld_guest_hold()) {
+            if (g.ready) rsx_vp_burst_dispatch_32(&g.rsx, 0, 0x0B80u, words);
+            return;
+        }
         for (u32 i = 0; i < 32; ++i)
             rsx_live_draw_method(0x0B80u + i * 4u, words[i]);
         return;

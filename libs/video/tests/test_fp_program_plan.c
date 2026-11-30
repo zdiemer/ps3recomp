@@ -48,7 +48,7 @@ static void parity(rsx_fp_program_plan* plan, const u8* code, u32 bytes)
     const unsigned long long middle = g_rsx_fp_nonfinite_constants;
     const int cb = rsx_fp_program_plan_constants(plan, code, bytes, &b);
     assert(ca == cb && ca >= 0);
-    assert(!memcmp(&a, &b, sizeof(a)));
+    assert(a.count == b.count && !memcmp(a.values, b.values, (size_t)a.count * 16u));
     assert(middle - start == g_rsx_fp_nonfinite_constants - middle);
     assert(rsx_fp_program_plan_size(plan) == rsx_fp_program_size(code, bytes));
     for (u32 seed = 0; seed < 12; ++seed) {
