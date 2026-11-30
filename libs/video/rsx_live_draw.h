@@ -102,6 +102,12 @@ void rsx_live_draw_set_display_buffer(u32 buffer_id, u32 location, u32 offset,
 /* Feed one NV method write. No-op when disabled or uninitialized. */
 void rsx_live_draw_method(u32 method, u32 arg);
 
+/* Bracket one FIFO drain on its consumer thread. Inside it the consumer may
+ * keep the movie/host handshake's guest-active count between methods; the
+ * end releases it, so call both around every drain. */
+void rsx_live_draw_fifo_begin(void);
+void rsx_live_draw_fifo_end(void);
+
 /* Feed a complete 32-word NV4097 transform-program upload burst. */
 void rsx_live_draw_vp_burst_32(const u32 words[32]);
 

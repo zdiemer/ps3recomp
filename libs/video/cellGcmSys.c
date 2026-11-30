@@ -1998,7 +1998,9 @@ void cellGcm_rsx_process_fifo(void)
         const u32 put_before=context_valid ? vm_read32(GCM_CONTROL_GUEST_ADDR) : 0;
         const u32 renderer_frame=rsx_live_draw_get_frames();
         gcm_slow_drain_event event={0};
+        rsx_live_draw_fifo_begin();
         gcm_rsx_process_fifo_unlocked(&event);
+        rsx_live_draw_fifo_end();
         const u32 get_after=s_fifo_getoff;
         const u32 put_after=context_valid ? vm_read32(GCM_CONTROL_GUEST_ADDR) : 0;
         /* Body duration intentionally includes these bounded state snapshots. */
@@ -2031,7 +2033,9 @@ void cellGcm_rsx_process_fifo(void)
     }
 #endif
     AcquireSRWLockExclusive(&s_gcm_fifo_lock);
+    rsx_live_draw_fifo_begin();
     gcm_rsx_process_fifo_unlocked(NULL);
+    rsx_live_draw_fifo_end();
     ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
 }
 /* END GCM SLOW DRAIN WRAPPER */

@@ -54,6 +54,8 @@ void rsx_live_draw_set_display_buffer(
 { (void)b; (void)l; (void)o; (void)p; (void)w; (void)h; }
 void rsx_live_draw_method(u32 m, u32 a) { (void)m; (void)a; }
 void rsx_live_draw_vp_burst_32(const u32 words[32]) { (void)words; }
+void rsx_live_draw_fifo_begin(void) {}
+void rsx_live_draw_fifo_end(void) {}
 void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
 void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
 { (void)d; (void)o; (void)v; }
@@ -1953,6 +1955,12 @@ static void ld_movement_camera_snapshot(LONG phase)
 static SRWLOCK g_ld_access_lock = SRWLOCK_INIT;
 static volatile LONG g_ld_guest_active = 0;
 static volatile LONG g_ld_host_waiting = 0;
+/* Within one FIFO drain the consumer keeps its guest-active count between
+ * methods instead of paying two locked operations per method. A host that
+ * raises host_waiting still waits for the count to reach zero; the consumer
+ * sees the flag at its next method and releases, and every drain releases
+ * before it returns, so the host never waits on an idle consumer. */
+static __declspec(thread) int t_ld_fifo_drain, t_ld_guest_held;
 
 static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes)
 {
@@ -12282,6 +12290,40 @@ void rsx_live_draw_set_display_buffer(
             buffer_id, location, offset, pitch, width, height);
 }
 
+/* Returns 1 while this thread holds the guest-active count with no host
+ * waiting and movie mode off: a method may then dispatch directly. Returns 0
+ * holding nothing; the caller takes the ordinary per-method path. */
+static int ld_guest_hold(void)
+{
+    if (t_ld_guest_held) {
+        if (!g_ld_movie_mode && !g_ld_host_waiting) return 1;
+        t_ld_guest_held = 0;
+        InterlockedDecrement(&g_ld_guest_active);
+        return 0;
+    }
+    if (!t_ld_fifo_drain || g_ld_movie_mode || g_ld_host_waiting) return 0;
+    /* The same handshake as one method: the locked increment orders the
+     * count's store before the host_waiting load. */
+    InterlockedIncrement(&g_ld_guest_active);
+    if (!g_ld_movie_mode && !g_ld_host_waiting) {
+        t_ld_guest_held = 1;
+        return 1;
+    }
+    InterlockedDecrement(&g_ld_guest_active);
+    return 0;
+}
+
+void rsx_live_draw_fifo_begin(void) { t_ld_fifo_drain = 1; }
+
+void rsx_live_draw_fifo_end(void)
+{
+    t_ld_fifo_drain = 0;
+    if (t_ld_guest_held) {
+        t_ld_guest_held = 0;
+        InterlockedDecrement(&g_ld_guest_active);
+    }
+}
+
 void rsx_live_draw_method(u32 method, u32 arg)
 {
     /* Bounded ingress trace for the a010 live-vs-capture comparison.  Keep the
@@ -12314,6 +12356,11 @@ void rsx_live_draw_method(u32 method, u32 arg)
     const int composite = ld_movie_composite_ui_enabled();
     const int serialized = composite || g_ld_debug_layer_enabled;
     if (serialized) {
+        if (ld_guest_hold()) {
+            if (g.ready)
+                rsx_dispatch_method(&g.rsx, method, arg);
+            return;
+        }
         for (;;) {
             if (g_ld_movie_mode || g_ld_host_waiting) {
                 while (g_ld_host_waiting)
@@ -12367,6 +12414,12 @@ void rsx_live_draw_vp_burst_32(const u32 words[32])
      * VP instruction words, so it can update the 32-word burst in one call. */
     if (ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled ||
         g_ld_movie_mode) {
+        /* Under a held drain count no host can interleave between words. */
+        if ((ld_movie_composite_ui_enabled() || g_ld_debug_layer_enabled) &&
+            ld_guest_hold()) {
+            if (g.ready) rsx_vp_burst_dispatch_32(&g.rsx, 0, 0x0B80u, words);
+            return;
+        }
         for (u32 i = 0; i < 32; ++i)
             rsx_live_draw_method(0x0B80u + i * 4u, words[i]);
         return;
