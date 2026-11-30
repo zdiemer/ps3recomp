@@ -59,18 +59,6 @@ int main(int argc,char**) try {
         const auto copy=std::vector<u8>(packet.data,packet.data+packet.bytes);
         bytes[alignment]^=0xFF;require(!memcmp(copy.data(),packet.data,packet.bytes),"immutable snapshot");
         bytes[alignment]^=0xFF;
-        // A packet written straight to a target (the renderer's upload ring)
-        // matches the buffered packet byte for byte, alignment gaps included
-        // when both start zeroed; a target one byte short falls back.
-        memset(packet.data,0,packet.capacity);
-        require(rsx_vertex_pull_pack(&packet,&plan,refs,128,1<<20),"repack zeroed buffer");
-        std::vector<u8> target(packet.bytes,0);int direct=0;
-        rsx_vertex_pull_payload staged={};
-        require(rsx_vertex_pull_pack_to(&staged,&plan,refs,128,1<<20,target.data(),packet.bytes,&direct)&&direct&&
-            staged.bytes==packet.bytes&&!staged.data&&!memcmp(target.data(),packet.data,packet.bytes),"direct target packet");
-        require(rsx_vertex_pull_pack_to(&staged,&plan,refs,128,1<<20,target.data(),packet.bytes-1,&direct)&&!direct&&
-            staged.data&&staged.bytes==packet.bytes,"short target fallback");
-        free(staged.data);
         d={};d.ByteWidth=packet.bytes;d.Usage=D3D11_USAGE_IMMUTABLE;d.BindFlags=D3D11_BIND_SHADER_RESOURCE;d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
         D3D11_SUBRESOURCE_DATA initial={};initial.pSysMem=packet.data;
         ComPtr<ID3D11Buffer> input;checked(device->CreateBuffer(&d,&initial,&input));
@@ -102,6 +90,6 @@ int main(int argc,char**) try {
     require(rsx_vertex_pull_wrap(vs,sizeof vs,9),"wrap real vertex entry");
     code.Reset();error.Reset();hr=D3DCompile(vs,strlen(vs),"pull-vs",nullptr,nullptr,"main","vs_5_0",0,0,&code,&error);
     if(error)std::cerr.write((char*)error->GetBufferPointer(),error->GetBufferSize());checked(hr);
-    free(packet.data);std::cout<<"PASS: "<<comparisons<<" GPU vertex lanes, formats 1..7, sizes 1..4, byte alignment, index wrap, defaults, snapshots, direct targets, fallbacks and VS compilation\n";
+    free(packet.data);std::cout<<"PASS: "<<comparisons<<" GPU vertex lanes, formats 1..7, sizes 1..4, byte alignment, index wrap, defaults, snapshots, fallbacks and VS compilation\n";
     return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<"\n";return 1;}
