@@ -1968,6 +1968,22 @@ static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes)
     return g.guest_ptr(g.guest_user, location, offset, min_bytes);
 }
 static u64 fnv1a(const void* data, u32 n, u64 h);
+/* For keys that live only in memory for this process (hash buckets, crash
+ * breadcrumbs), never for anything persisted or compared with an fnv1a
+ * value: eight bytes per multiply where fnv1a takes one. */
+static u64 ld_key_hash(const void* data, u32 n, u64 h)
+{
+    const u8* p = (const u8*)data;
+    for (; n >= 8; p += 8, n -= 8) {
+        u64 w; memcpy(&w, p, 8);
+        h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+    }
+    if (n) {
+        u64 w = 0; memcpy(&w, p, n);
+        h = (h ^ w ^ (u64)n << 56) * 0x9E3779B97F4A7C15ull; h ^= h >> 32;
+    }
+    return h;
+}
 static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface);
 static u64 live_legacy_pso_key(void);
 static void ld_vertex_diag_emit(const char* reason, int dump_surface);
@@ -4143,7 +4159,7 @@ static u32 texture_cache_bucket(const rsx_dsp_texture* t)
     const u32 key[] = {t->location, t->offset, t->format, t->width, t->height,
                        t->pitch, t->remap & 0xFFFFu, t->cubemap,
                        t->mipmaps, t->dimension};
-    return (u32)fnv1a(key, sizeof(key), 1469598103934665603ull) & (TEXTURE_BUCKETS - 1u);
+    return (u32)ld_key_hash(key, sizeof(key), 1469598103934665603ull) & (TEXTURE_BUCKETS - 1u);
 }
 
 static u32 texture_cache_find(const rsx_dsp_texture* t, u32 bucket)
@@ -11353,12 +11369,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r,
     if (vtex_mask)
         vtex_table = srv_table(vtex_slots);
     u64 descriptor_signature =
-        fnv1a(slots, sizeof(slots), 1469598103934665603ull);
+        ld_key_hash(slots, sizeof(slots), 1469598103934665603ull);
     descriptor_signature =
-        fnv1a(smp_slots, sizeof(smp_slots), descriptor_signature);
+        ld_key_hash(smp_slots, sizeof(smp_slots), descriptor_signature);
     if (vtex_mask)
         descriptor_signature =
-            fnv1a(vtex_slots, sizeof(vtex_slots), descriptor_signature);
+            ld_key_hash(vtex_slots, sizeof(vtex_slots), descriptor_signature);
 
     const float W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
     const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
