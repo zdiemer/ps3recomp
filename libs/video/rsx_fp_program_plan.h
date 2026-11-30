@@ -27,8 +27,9 @@ int rsx_fp_program_plan_matches(
 
 /* The caller supplies the constant storage for this code version. This does
  * not rescan instructions; caller must own the version or have matched it.
- * Output (including unused slots) and non-finite accounting match the legacy
- * collector. Returns count, or -1 for invalid/truncated storage. */
+ * Count, the used slots and non-finite accounting match the legacy collector;
+ * like it, rows past count are left as they were. Returns count, or -1 for
+ * invalid/truncated storage. */
 int rsx_fp_program_plan_constants(const rsx_fp_program_plan* plan,
     const u8* code, u32 bytes, rsx_fp_constant_block* out);
 

@@ -78,7 +78,6 @@ int rsx_fp_program_plan_constants(const rsx_fp_program_plan* p,
 {
     if (!p || !code || !out || bytes < p->size)
         return -1;
-    memset(out, 0, sizeof(*out));
     for (u32 i = 0; i < p->constant_count; ++i)
         for (u32 j = 0; j < 4u; ++j)
             out->values[i][j] = rsx_fp_sanitize_constant_word(
