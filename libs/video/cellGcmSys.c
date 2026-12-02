@@ -939,21 +939,35 @@ static int nv3089_copy_rows(u32 src, u32 dst, u32 bpp)
             (g_ww_hi>g_ww_lo && first_dst<g_ww_hi && g_ww_lo<end_dst)) return 0;
     static u8* row;
     static size_t capacity;
+    static u32* columns;
+    static size_t column_capacity;
     const size_t bytes=(size_t)(x1-x0)*bpp;
+    const int scaled=s_nv3089.ds_dx!=0x100000u;
     if (bytes>capacity) {
         u8* grown=(u8*)realloc(row,bytes);
         if (!grown) return 0;
         row=grown; capacity=bytes;
     }
+    if (scaled) {
+        /* Every row samples the same source columns: their byte offsets. */
+        if (x1-x0>column_capacity) {
+            u32* grown=(u32*)realloc(columns,(size_t)(x1-x0)*sizeof *columns);
+            if (!grown) return 0;
+            columns=grown; column_capacity=x1-x0;
+        }
+        for (u32 x=x0; x<x1; ++x)
+            columns[x-x0]=(u32)(((((u64)u<<8)+(u64)x*s_nv3089.ds_dx)>>20)*bpp);
+    }
     for (u32 y=y0; y<y1; ++y) {
         const u64 sy=(((u64)v<<8)+(u64)y*s_nv3089.dt_dy)>>20;
         const u8* source=vm_base+src+sy*pitch;
         const u8* copy=source+sx0*bpp;
-        if (s_nv3089.ds_dx!=0x100000u) {
-            for (u32 x=x0; x<x1; ++x) {
-                const u64 sx=(((u64)u<<8)+(u64)x*s_nv3089.ds_dx)>>20;
-                memcpy(row+(size_t)(x-x0)*bpp,source+sx*bpp,bpp);
-            }
+        if (scaled) {
+            /* Fixed-size pixel copies (one per bpp) compile to plain moves. */
+            const u32 n=x1-x0;
+            if (bpp==4) for (u32 i=0; i<n; ++i) memcpy(row+(size_t)i*4,source+columns[i],4);
+            else if (bpp==2) for (u32 i=0; i<n; ++i) memcpy(row+(size_t)i*2,source+columns[i],2);
+            else for (u32 i=0; i<n; ++i) row[i]=source[columns[i]];
             copy=row;
         }
         vm_memcpy_to((u32)((u64)dst+(oy+y)*(u64)dpitch+(ox+x0)*(u64)bpp),copy,bytes);
