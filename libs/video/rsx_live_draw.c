@@ -65,6 +65,10 @@ unsigned rsx_live_draw_gpu_count(void) { return 0; }
 const char* rsx_live_draw_gpu_label(unsigned i) { (void)i; return NULL; }
 const char* rsx_live_draw_gpu_selected(void) { return NULL; }
 int rsx_live_draw_gpu_fallback(void) { return 0; }
+int rsx_live_draw_probe_gpu(unsigned long long* b, char* l, size_t n)
+{ if (b) *b = 0; if (l && n) l[0] = 0; return 0; }
+int rsx_live_draw_gpu_memory(unsigned long long* u, unsigned long long* p, unsigned long long* b)
+{ if (u) *u = 0; if (p) *p = 0; if (b) *b = 0; return 0; }
 void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
 void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
 { (void)d; (void)o; (void)v; }
@@ -12375,7 +12379,7 @@ static rsx_adapter_entry g_ld_gpu_list[RSX_ADAPTER_MAX];
 static LUID g_ld_gpu_luid[RSX_ADAPTER_MAX];
 static char g_ld_gpu_labels[RSX_ADAPTER_MAX][RSX_ADAPTER_NAME_MAX + 8];
 static unsigned g_ld_gpu_count;
-static int g_ld_gpu_chosen = -1, g_ld_gpu_fallback_reason;
+static int g_ld_gpu_chosen = -1, g_ld_gpu_fallback_reason, g_ld_gpu_listed;
 
 unsigned rsx_live_draw_gpu_count(void) { return g_ld_gpu_count; }
 const char* rsx_live_draw_gpu_label(unsigned i)
@@ -12439,10 +12443,11 @@ static IDXGIAdapter1* ld_gpu_select(IDXGIFactory4* factory)
     }
     for (unsigned i = 0; i < g_ld_gpu_count; ++i) {
         rsx_adapter_label(g_ld_gpu_list, i, g_ld_gpu_labels[i], sizeof(g_ld_gpu_labels[i]));
-        fprintf(stderr, "[gpu] adapter %u: %s%s%s\n", i + 1, g_ld_gpu_labels[i],
+        if (!g_ld_gpu_listed) fprintf(stderr, "[gpu] adapter %u: %s%s%s\n", i + 1, g_ld_gpu_labels[i],
                 g_ld_gpu_list[i].software ? " (software)" : "",
                 g_ld_gpu_list[i].supported ? "" : " (no D3D12 feature level 11_0)");
     }
+    g_ld_gpu_listed = 1;
     const char* policy = getenv("RSX_GPU");
     const int chosen = rsx_adapter_choose(g_ld_gpu_list, g_ld_gpu_count, policy,
                                           &g_ld_gpu_fallback_reason);
@@ -12456,6 +12461,79 @@ static IDXGIAdapter1* ld_gpu_select(IDXGIFactory4* factory)
     }
     g_ld_gpu_chosen = chosen;
     return ld_gpu_by_luid(factory, g_ld_gpu_luid[chosen]);
+}
+
+/* GPU memory. RSX_GPU_BUDGET_MB (diagnostics) replaces the budget Windows
+ * reports, in MB; 0 makes the budget unavailable. */
+static IDXGIAdapter3* g_ld_gpu_memory_adapter;
+static unsigned g_ld_gpu_memory_tick;
+static volatile LONG g_ld_gpu_over_budget;
+static unsigned long long g_ld_gpu_usage, g_ld_gpu_peak, g_ld_gpu_budget;
+
+static int ld_gpu_budget_override(unsigned long long* budget)
+{
+    const char* value = getenv("RSX_GPU_BUDGET_MB");
+    if (!value || !*value) return 0;
+    *budget = strtoull(value, NULL, 10) << 20;
+    return 1;
+}
+
+int rsx_live_draw_probe_gpu(unsigned long long* budget, char* label, size_t cap)
+{
+    *budget = 0;
+    if (label && cap) label[0] = 0;
+    IDXGIFactory4* factory = NULL;
+    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) return 0;
+    IDXGIAdapter1* adapter = ld_gpu_select(factory);
+    int ok = 0;
+    if (adapter) {
+        if (label && cap && g_ld_gpu_chosen >= 0)
+            snprintf(label, cap, "%s", g_ld_gpu_labels[g_ld_gpu_chosen]);
+        IDXGIAdapter3* a3 = NULL;
+        if (SUCCEEDED(adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3, (void**)&a3))) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO info;
+            if (SUCCEEDED(a3->lpVtbl->QueryVideoMemoryInfo(a3, 0,
+                    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
+                *budget = info.Budget; ok = 1;
+            }
+            a3->lpVtbl->Release(a3);
+        }
+        adapter->lpVtbl->Release(adapter);
+    }
+    factory->lpVtbl->Release(factory);
+    unsigned long long forced;
+    if (ld_gpu_budget_override(&forced)) { *budget = forced; ok = forced != 0; }
+    return ok && *budget;
+}
+
+int rsx_live_draw_gpu_memory(unsigned long long* usage, unsigned long long* peak,
+                             unsigned long long* budget)
+{
+    if (usage) *usage = g_ld_gpu_usage;
+    if (peak) *peak = g_ld_gpu_peak;
+    if (budget) *budget = g_ld_gpu_budget;
+    return (int)InterlockedCompareExchange(&g_ld_gpu_over_budget, 0, 0);
+}
+
+/* Every 128 presents: this process's local GPU memory against its budget.
+ * Over budget, Windows moves resources out of video memory and the frame
+ * rate can drop; say so once. */
+static void ld_gpu_memory_check(void)
+{
+    if (!g_ld_gpu_memory_adapter || (g_ld_gpu_memory_tick++ & 127u)) return;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info;
+    if (FAILED(g_ld_gpu_memory_adapter->lpVtbl->QueryVideoMemoryInfo(
+            g_ld_gpu_memory_adapter, 0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) return;
+    unsigned long long budget = info.Budget;
+    ld_gpu_budget_override(&budget);
+    g_ld_gpu_usage = info.CurrentUsage;
+    g_ld_gpu_budget = budget;
+    if (info.CurrentUsage > g_ld_gpu_peak) g_ld_gpu_peak = info.CurrentUsage;
+    if (budget && info.CurrentUsage > budget &&
+        !InterlockedCompareExchange(&g_ld_gpu_over_budget, 1, 0))
+        fprintf(stderr, "[gpu-memory] using %llu MB of a %llu MB budget; lower render "
+                        "resolution, render scale or shadow resolution if the frame rate drops\n",
+                info.CurrentUsage >> 20, budget >> 20);
 }
 
 /* One line describing the device actually created, for support reports. */
@@ -12531,6 +12609,11 @@ static void ld_gpu_report(IDXGIFactory4* factory, HWND hwnd)
         if (SUCCEEDED(output->lpVtbl->GetDesc(output, &od)) && od.Monitor == monitor) direct = 1;
         output->lpVtbl->Release(output);
     }
+    if (g_ld_gpu_memory_adapter) g_ld_gpu_memory_adapter->lpVtbl->Release(g_ld_gpu_memory_adapter);
+    g_ld_gpu_memory_adapter = NULL; g_ld_gpu_memory_tick = 0;
+    g_ld_gpu_usage = g_ld_gpu_peak = g_ld_gpu_budget = 0;
+    InterlockedExchange(&g_ld_gpu_over_budget, 0);
+    adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3, (void**)&g_ld_gpu_memory_adapter);
     if (direct) fprintf(stderr, "[gpu] the game's display is connected to this GPU\n");
     else fprintf(stderr, "[gpu] the game's display is connected to another GPU; "
                          "Windows copies each frame across, which adds some latency\n");
@@ -12815,23 +12898,29 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
         D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&g.upload);
     D3D12_RANGE rr = {0, 0};
-    g.upload->lpVtbl->Map(g.upload, 0, &rr, (void**)&g.upload_mapped);
+    if (g.upload) g.upload->lpVtbl->Map(g.upload, 0, &rr, (void**)&g.upload_mapped);
 
     bd.Width = VERT_BUFFER_SIZE;
     g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
         D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&g.vb);
-    g.vb->lpVtbl->Map(g.vb, 0, &rr, (void**)&g.vb_mapped);
+    if (g.vb) g.vb->lpVtbl->Map(g.vb, 0, &rr, (void**)&g.vb_mapped);
 
     bd.Width = INDEX_BUFFER_SIZE;
     g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
         D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&g.ib);
-    g.ib->lpVtbl->Map(g.ib, 0, &rr, (void**)&g.ib_mapped);
+    if (g.ib) g.ib->lpVtbl->Map(g.ib, 0, &rr, (void**)&g.ib_mapped);
 
     bd.Width = CB_RING_BYTES;
     g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
         D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&g.cb);
-    g.cb->lpVtbl->Map(g.cb, 0, &rr, (void**)&g.cb_mapped);
+    if (g.cb) g.cb->lpVtbl->Map(g.cb, 0, &rr, (void**)&g.cb_mapped);
 
+    if (!g.upload || !g.vb || !g.ib || !g.cb || !g.upload_mapped || !g.vb_mapped ||
+        !g.ib_mapped || !g.cb_mapped) {
+        fprintf(stderr, "[gpu-memory] cannot allocate the renderer's buffers; close other "
+                        "programs using the GPU or choose another GPU\n");
+        return -1;
+    }
     bd.Width = PS_CB_RING_BYTES;
     g.dev->lpVtbl->CreateCommittedResource(
         g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
@@ -13840,6 +13929,7 @@ void rsx_live_draw_present(u32 buffer_id)
 {
     if (!g.ready) return;
     ld_pull_update();
+    ld_gpu_memory_check();
     if (!ld_refresh_display_state()) return;
     if (g_ld_frames%60==0) {
         static const char* clear_control=(const char*)-1;
@@ -15419,6 +15509,8 @@ void rsx_live_draw_shutdown(void)
     if (g_ld_bias_list) { g_ld_bias_list->lpVtbl->Release(g_ld_bias_list); g_ld_bias_list=NULL; }
     for (u32 page = 0; page < g.smp_page_count; ++page)
         g.smp_pages[page]->lpVtbl->Release(g.smp_pages[page]);
+    if (g_ld_gpu_memory_adapter) g_ld_gpu_memory_adapter->lpVtbl->Release(g_ld_gpu_memory_adapter);
+    g_ld_gpu_memory_adapter = NULL;
     if (g.dev) g.dev->lpVtbl->Release(g.dev);
     memset(&g, 0, sizeof(g));
     free(dc.arr); dc.arr = NULL; dc.n_arr = dc.cap_arr = 0;
