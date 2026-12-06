@@ -59,6 +59,8 @@ void rsx_live_draw_method(u32 m, u32 a) { (void)m; (void)a; }
 void rsx_live_draw_vp_burst_32(const u32 words[32]) { (void)words; }
 void rsx_live_draw_fifo_begin(void) {}
 void rsx_live_draw_fifo_end(void) {}
+void rsx_live_draw_set_fifo_source(rsx_live_draw_fifo_put_fn p, rsx_live_draw_fifo_lookahead_fn l)
+{ (void)p; (void)l; }
 void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
 void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
 { (void)d; (void)o; (void)v; }
@@ -280,6 +282,7 @@ static int ld_vertex_cache_enabled(void)
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <d3dcompiler.h>
+#include "rsx_shader_compile_pool.h"
 #include "rsx_color_clear.h"
 #include "rsx_render_resolution.h"
 #include "rsx_graphics_settings.h"
@@ -6693,6 +6696,8 @@ static DWORD WINAPI shader_bundle_shutdown_worker(void* argument)
     return saved ? 1u : 0u;
 }
 
+static void ld_compile_pool_finish(void);
+
 int rsx_live_draw_finish_shader_bundle(unsigned timeout_ms)
 {
     const ULONGLONG began = GetTickCount64();
@@ -6703,6 +6708,9 @@ int rsx_live_draw_finish_shader_bundle(unsigned timeout_ms)
     const LONG prior = InterlockedCompareExchange(
         &g_shader_bundle_dump_state, 1, 0);
     if (prior != 0) return prior == 2;
+    /* No more draws follow: keep finished background compiles in the
+     * bundle and disk cache, and stop the workers before the caches move. */
+    ld_compile_pool_finish();
     job = (shader_bundle_shutdown_job*)calloc(1, sizeof(*job));
     if (!job || !shader_bundle_path(job->path)) {
         free(job);
@@ -7352,6 +7360,66 @@ static void ld_pull_profile(u32 frame, LONGLONG qpc)
 }
 #endif
 
+/* Shader compile pool (rsx_shader_compile_pool.h). Started on the first
+ * compile miss; RSX_SHADER_COMPILE_THREADS=<n> sets the worker count for
+ * diagnostics, 0 compiles every shader inline on the renderer thread. */
+static rsx_shader_compile_pool g_ld_compile_pool;
+static int g_ld_compile_pool_state; /* 0 not started, 1 running, -1 off */
+
+static int ld_compile_pool_on(void)
+{
+    if (!g_ld_compile_pool_state) {
+        const char* configured = getenv("RSX_SHADER_COMPILE_THREADS");
+        u32 threads;
+        if (configured && *configured) {
+            threads = (u32)strtoul(configured, NULL, 10);
+        } else {
+            const DWORD cpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+            threads = cpus >= 8 ? cpus / 2 : 2;
+            if (threads > 8) threads = 8;
+        }
+        const u32 started = threads
+            ? rsx_shader_compile_pool_start(&g_ld_compile_pool, threads) : 0;
+        g_ld_compile_pool_state = started ? 1 : -1;
+        fprintf(stderr, "[shader-prefetch] %u compile workers\n", started);
+    }
+    return g_ld_compile_pool_state > 0;
+}
+
+static void ld_compile_pool_submit(u32 stage, const char* source, u32 length, u64 hash)
+{
+    if (ld_compile_pool_on())
+        rsx_shader_compile_pool_submit(&g_ld_compile_pool, stage, source, length, hash);
+}
+
+/* The pool's result when it owns this source, otherwise an inline compile:
+ * both are rsx_shader_compile_stage, so the bytecode is the same. */
+static HRESULT ld_compile_take(u32 stage, const char* source, u32 length, u64 hash,
+                               ID3DBlob** code, ID3DBlob** errors)
+{
+    HRESULT hr = E_FAIL;
+    if (g_ld_compile_pool_state > 0 &&
+        rsx_shader_compile_pool_take(&g_ld_compile_pool, stage, source, length, hash,
+                                     code, errors, &hr))
+        return hr;
+    return rsx_shader_compile_stage(stage, source, length, code, errors);
+}
+
+static void ld_compile_pool_store(void* user, u32 stage, const char* source, u32 length,
+                                  u64 hash, HRESULT hr, ID3DBlob* code)
+{
+    (void)user; (void)hr;
+    if (!code) return;
+    shader_blob_cache_t* cache = stage == 'V' ? &g.vs_blobs : &g.ps_blobs;
+    int seen = 0;
+    ID3DBlob* existing = shader_blob_cache_find(cache, source, length, hash, NULL, &seen);
+    if (existing) { existing->lpVtbl->Release(existing); return; }
+    shader_disk_cache_store(stage, source, length, hash, code);
+    shader_blob_cache_insert_accounted(cache, source, length, hash, code, stage, seen);
+}
+
+static void ld_shader_prefetch(void);
+
 static ID3D12PipelineState* build_pso(
     const char* vs_hlsl, const char* ps_hlsl, const render_state_t* rs,
     const rsx_vertex_layout_plan* masked_layout, int packed_offsets,
@@ -7384,63 +7452,20 @@ static ID3D12PipelineState* build_pso(
 #if defined(YZ_PERF_PROFILE)
     g_ld_profile.total.vs_blob_lookup_qpc +=
         (u64)(ld_profile_qpc() - vs_lookup_begin);
-#endif
-    HRESULT vs_hr = S_OK;
     if (vs) {
-#if defined(YZ_PERF_PROFILE)
         g_ld_profile.total.vs_blob_hits++;
         if (vs_post_boundary_hit)
             g_ld_profile.total.vs_post_boundary_repeats++;
-#endif
     } else {
-#if defined(YZ_PERF_PROFILE)
         g_ld_profile.total.vs_blob_misses++;
+    }
 #endif
+    if (!vs) {
         vs = shader_disk_cache_load('V', vs_hlsl, vs_length, vs_hash, slow_draw);
-        if (vs) {
+        if (vs)
             shader_blob_cache_insert_accounted(
                 &g.vs_blobs, vs_hlsl, vs_length, vs_hash, vs,
                 'V', vs_hash_seen);
-        } else {
-#if defined(YZ_PERF_PROFILE)
-            g_ld_profile.total.vs_compile_calls++;
-            const LONGLONG compile_begin = ld_profile_qpc();
-#endif
-            const u64 slow_compile_begin = slow_draw && slow_draw->active
-                ? ld_slow_draw_qpc() : 0;
-            vs_hr = D3DCompile(
-                vs_hlsl, vs_length, "xvs", NULL, NULL, "main",
-                "vs_5_0", 0, 0, &vs, &err);
-            if (slow_draw && slow_draw->active) {
-                const u64 slow_compile_end = ld_slow_draw_qpc();
-                if (slow_compile_end >= slow_compile_begin)
-                    slow_draw->event.d3d_compile_ticks +=
-                        slow_compile_end - slow_compile_begin;
-            }
-#if defined(YZ_PERF_PROFILE)
-            g_ld_profile.total.vs_compile_qpc +=
-                (u64)(ld_profile_qpc() - compile_begin);
-#endif
-            if (SUCCEEDED(vs_hr)) {
-                shader_disk_cache_store(
-                    'V', vs_hlsl, vs_length, vs_hash, vs);
-                shader_blob_cache_insert_accounted(
-                    &g.vs_blobs, vs_hlsl, vs_length, vs_hash, vs,
-                    'V', vs_hash_seen);
-            }
-        }
-    }
-    if (FAILED(vs_hr)) {
-        if (compile_fail_logs++ < 32) {
-            const char* msg = err ? (const char*)err->lpVtbl->GetBufferPointer(err)
-                                  : "no compiler diagnostic";
-            fprintf(stderr, "[pso-fail] vertex compile: %.768s\n", msg);
-        }
-        if (err) err->lpVtbl->Release(err); return NULL;
-    }
-    if (err) {
-        err->lpVtbl->Release(err);
-        err = NULL;
     }
 #if defined(YZ_PERF_PROFILE)
     g_ld_profile.total.ps_blob_lookups++;
@@ -7454,39 +7479,55 @@ static ID3D12PipelineState* build_pso(
 #if defined(YZ_PERF_PROFILE)
     g_ld_profile.total.ps_blob_lookup_qpc +=
         (u64)(ld_profile_qpc() - ps_lookup_begin);
-#endif
-    HRESULT ps_hr = S_OK;
     if (ps) {
-#if defined(YZ_PERF_PROFILE)
         g_ld_profile.total.ps_blob_hits++;
         if (ps_post_boundary_hit)
             g_ld_profile.total.ps_post_boundary_repeats++;
-#endif
     } else {
-#if defined(YZ_PERF_PROFILE)
         g_ld_profile.total.ps_blob_misses++;
+    }
 #endif
+    if (!ps) {
         ps = shader_disk_cache_load('P', ps_hlsl, ps_length, ps_hash, slow_draw);
-        if (ps) {
+        if (ps)
             shader_blob_cache_insert_accounted(
                 &g.ps_blobs, ps_hlsl, ps_length, ps_hash, ps,
                 'P', ps_hash_seen);
-        } else {
+    }
+    HRESULT vs_hr = S_OK, ps_hr = S_OK;
+    ID3DBlob* ps_err = NULL;
+    if (!vs || !ps) {
+        const u64 slow_compile_begin = slow_draw && slow_draw->active
+            ? ld_slow_draw_qpc() : 0;
+        /* Queue this draw's own compiles first so workers start on them while
+         * the prefetch looks ahead for the rest of the frame's new shaders. */
+        if (!vs) ld_compile_pool_submit('V', vs_hlsl, vs_length, vs_hash);
+        if (!ps) ld_compile_pool_submit('P', ps_hlsl, ps_length, ps_hash);
+        ld_shader_prefetch();
+        if (!vs) {
+#if defined(YZ_PERF_PROFILE)
+            g_ld_profile.total.vs_compile_calls++;
+            const LONGLONG compile_begin = ld_profile_qpc();
+#endif
+            vs_hr = ld_compile_take('V', vs_hlsl, vs_length, vs_hash, &vs, &err);
+#if defined(YZ_PERF_PROFILE)
+            g_ld_profile.total.vs_compile_qpc +=
+                (u64)(ld_profile_qpc() - compile_begin);
+#endif
+            if (SUCCEEDED(vs_hr)) {
+                shader_disk_cache_store(
+                    'V', vs_hlsl, vs_length, vs_hash, vs);
+                shader_blob_cache_insert_accounted(
+                    &g.vs_blobs, vs_hlsl, vs_length, vs_hash, vs,
+                    'V', vs_hash_seen);
+            }
+        }
+        if (!ps) {
 #if defined(YZ_PERF_PROFILE)
             g_ld_profile.total.ps_compile_calls++;
             const LONGLONG compile_begin = ld_profile_qpc();
 #endif
-            const u64 slow_compile_begin = slow_draw && slow_draw->active
-                ? ld_slow_draw_qpc() : 0;
-            ps_hr = D3DCompile(
-                ps_hlsl, ps_length, "xps", NULL, NULL, "main",
-                "ps_5_0", 0, 0, &ps, &err);
-            if (slow_draw && slow_draw->active) {
-                const u64 slow_compile_end = ld_slow_draw_qpc();
-                if (slow_compile_end >= slow_compile_begin)
-                    slow_draw->event.d3d_compile_ticks +=
-                        slow_compile_end - slow_compile_begin;
-            }
+            ps_hr = ld_compile_take('P', ps_hlsl, ps_length, ps_hash, &ps, &ps_err);
 #if defined(YZ_PERF_PROFILE)
             g_ld_profile.total.ps_compile_qpc +=
                 (u64)(ld_profile_qpc() - compile_begin);
@@ -7499,20 +7540,33 @@ static ID3D12PipelineState* build_pso(
                     'P', ps_hash_seen);
             }
         }
+        if (slow_draw && slow_draw->active) {
+            const u64 slow_compile_end = ld_slow_draw_qpc();
+            if (slow_compile_end >= slow_compile_begin)
+                slow_draw->event.d3d_compile_ticks +=
+                    slow_compile_end - slow_compile_begin;
+        }
     }
-    if (FAILED(ps_hr)) {
+    if (FAILED(vs_hr) || FAILED(ps_hr)) {
         if (compile_fail_logs++ < 32) {
-            const char* msg = err ? (const char*)err->lpVtbl->GetBufferPointer(err)
-                                  : "no compiler diagnostic";
-            fprintf(stderr, "[pso-fail] pixel compile: %.768s\n", msg);
+            ID3DBlob* failed = FAILED(vs_hr) ? err : ps_err;
+            const char* msg = failed
+                ? (const char*)failed->lpVtbl->GetBufferPointer(failed)
+                : "no compiler diagnostic";
+            fprintf(stderr, "[pso-fail] %s compile: %.768s\n",
+                    FAILED(vs_hr) ? "vertex" : "pixel", msg);
         }
         if (err) err->lpVtbl->Release(err);
-        vs->lpVtbl->Release(vs); return NULL;
+        if (ps_err) ps_err->lpVtbl->Release(ps_err);
+        if (vs) vs->lpVtbl->Release(vs);
+        if (ps) ps->lpVtbl->Release(ps);
+        return NULL;
     }
     if (err) {
         err->lpVtbl->Release(err);
         err = NULL;
     }
+    if (ps_err) ps_err->lpVtbl->Release(ps_err);
     D3D12_INPUT_ELEMENT_DESC il[16];
     const u32 input_count = g_ld_pull_active ? 0 :
         (masked_layout ? masked_layout->count : RSX_DSP_NUM_VERTEX_ATTR);
@@ -7641,13 +7695,40 @@ static rsx_fp_program_plan* ld_fp_program_plan_uncounted(u32 location, u32 offse
         ((u64)location << 32) | offset, code, RSX_FP_PROGRAM_PLAN_MAX_BYTES);
 }
 
-static ID3D12PipelineState* get_pso(
-    const rsx_vertex_layout_plan* masked_layout, int packed_payload,
-    ld_slow_draw_scope* slow_draw)
+/* Everything a draw's pipeline identity and generated HLSL depend on.
+ * Derived from the renderer state (g.rsx, guest memory, settings) by
+ * ld_pso_derive, which also refreshes g.fp_constants/g.fp_alpha_ref the
+ * way the draw path always has. Shared by get_pso and the shader prefetch
+ * so a predicted compile uses exactly the source the draw will. */
+typedef struct ld_pso_inputs {
+    const u8* vp_uc;
+    u32 start;
+    u32 vp_instrs;
+    u32 txl_mask;
+    u64 vp_hash;
+    u64 key;
+    const u8* fp_uc;
+    u32 fp_loc;
+    u32 fp_off;
+    u32 fp_size;
+    u32 fp_ctrl_raw;
+    u32 fp_ctrl;
+    u32 fp_ctrl_key;
+    u32 cube_mask;
+    u32 shadow_mask;
+    u32 vtex_mask;
+    u32 unnorm_mask;
+    u32 shader_window;
+    u32 reciprocal_w;
+    u32 unnorm_dim[16][2];
+    float raster_scale[2];
+    render_state_t rs;
+} ld_pso_inputs;
+static int ld_pso_derive(const rsx_vertex_layout_plan* masked_layout,
+                         int packed_payload, ld_pso_inputs* out)
 {
-    memset(&g_ld_current_pso, 0, sizeof(g_ld_current_pso));
     const u32 start = rsx_dsp_vp_start(&g.rsx);
-    if (start >= RSX_DSP_VP_INSTR) { LD_PSO_BAIL("no vertex program uploaded (vp start out of range)"); return NULL; }
+    if (start >= RSX_DSP_VP_INSTR) { LD_PSO_BAIL("no vertex program uploaded (vp start out of range)"); return 0; }
     const u8* vp_uc = (const u8*)(g.rsx.vp + start * 4);
     rsx_vp_program_info vp_info;
     const int cache_vp = (g_ld_cpu_work & 512u) != 0;
@@ -7655,12 +7736,12 @@ static ID3D12PipelineState* get_pso(
         ld_vp_cached_info(vp_uc, (RSX_DSP_VP_INSTR - start) * 16, &vp_info);
     const u32 vp_instrs = cache_vp ? vp_info.instructions :
         ld_vp_program_size(vp_uc, (RSX_DSP_VP_INSTR - start) * 16);
-    if (!vp_instrs) { LD_PSO_BAIL("vertex program has zero instructions"); return NULL; }
+    if (!vp_instrs) { LD_PSO_BAIL("vertex program has zero instructions"); return 0; }
 
     u32 fp_loc = 0;
     const u32 fp_off = rsx_dsp_fragment_program(&g.rsx, &fp_loc);
     const u8* fp_uc = guest_ptr(fp_loc, fp_off, 16);
-    if (!fp_uc) { LD_PSO_BAIL("fragment program address does not resolve to guest memory"); return NULL; }
+    if (!fp_uc) { LD_PSO_BAIL("fragment program address does not resolve to guest memory"); return 0; }
     rsx_fp_program_plan* fp_plan = ld_fp_program_plan(fp_loc, fp_off);
     const u32 fp_size = fp_plan ? rsx_fp_program_plan_size(fp_plan)
                               : ld_fp_program_size(fp_uc, 0x10000);
@@ -7701,11 +7782,11 @@ static ID3D12PipelineState* get_pso(
             }
             fflush(stderr);
         }
-        return NULL;
+        return 0;
     }
     /* re-resolve with the true size to validate the whole program is mapped */
     fp_uc = guest_ptr(fp_loc, fp_off, fp_size);
-    if (!fp_uc) { LD_PSO_BAIL("fragment program is not fully mapped in guest memory"); return NULL; }
+    if (!fp_uc) { LD_PSO_BAIL("fragment program is not fully mapped in guest memory"); return 0; }
 
     /* Fragment output register mode (fp16 h0 vs fp32 r0) is driven by the
      * SHADER_CONTROL word bit 0x40 (same fix as the replay harness â€” the
@@ -7761,7 +7842,7 @@ static ID3D12PipelineState* get_pso(
         : ld_fp_collect_constants(fp_uc, fp_size, &g.fp_constants);
     if (constant_count < 0) {
         LD_PSO_BAIL("fragment program constant collection failed");
-        return NULL;
+        return 0;
     }
     g.fp_alpha_ref = rsx_fp_alpha_ref(
         rs.alpha_ref_raw, rs.alpha_ref_format);
@@ -7778,7 +7859,7 @@ static ID3D12PipelineState* get_pso(
         key = fnv1a(fp_uc, fp_size, key);
     if (!key) {
         LD_PSO_BAIL("shader hash collapsed to zero");
-        return NULL;
+        return 0;
     }
     const u32 fp_ctrl_key = fp_ctrl & (0x40u | RSX_FP_CTRL_DEPTH_EXPORT);
     key = fnv1a(&fp_ctrl_key, sizeof(fp_ctrl_key), key);
@@ -7835,6 +7916,393 @@ static ID3D12PipelineState* get_pso(
         const u32 tag=0x31555047u; /* GPU1: raw vertex shader input */
         key=fnv1a(&tag,sizeof tag,key);
     }
+    out->vp_uc = vp_uc;
+    out->start = start;
+    out->vp_instrs = vp_instrs;
+    out->txl_mask = txl_mask;
+    out->vp_hash = vp_hash;
+    out->key = key;
+    out->fp_uc = fp_uc;
+    out->fp_loc = fp_loc;
+    out->fp_off = fp_off;
+    out->fp_size = fp_size;
+    out->fp_ctrl_raw = fp_ctrl_raw;
+    out->fp_ctrl = fp_ctrl;
+    out->fp_ctrl_key = fp_ctrl_key;
+    out->cube_mask = cube_mask;
+    out->shadow_mask = shadow_mask;
+    out->vtex_mask = vtex_mask;
+    out->unnorm_mask = unnorm_mask;
+    out->shader_window = shader_window;
+    out->reciprocal_w = reciprocal_w;
+    memcpy(out->unnorm_dim, unnorm_dim, sizeof(out->unnorm_dim));
+    out->raster_scale[0] = raster_scale[0];
+    out->raster_scale[1] = raster_scale[1];
+    out->rs = rs;
+    (void)constant_count;
+    return 1;
+}
+
+/* Decompiles and patches the HLSL for derived inputs. *vi/*fi > 0 on success. */
+static void ld_pso_generate(const ld_pso_inputs* in,
+                            const rsx_vertex_layout_plan* masked_layout,
+                            char* vs_hlsl, size_t vs_cap,
+                            char* ps_hlsl, size_t ps_cap, int* vi_out, int* fi_out)
+{
+    const u8* vp_uc = in->vp_uc;
+    const u32 start = in->start;
+    const u32 vp_instrs = in->vp_instrs;
+    const u32 txl_mask = in->txl_mask;
+    const u64 vp_hash = in->vp_hash;
+    const u64 key = in->key;
+    const u8* fp_uc = in->fp_uc;
+    const u32 fp_loc = in->fp_loc;
+    const u32 fp_off = in->fp_off;
+    const u32 fp_size = in->fp_size;
+    const u32 fp_ctrl_raw = in->fp_ctrl_raw;
+    const u32 fp_ctrl = in->fp_ctrl;
+    const u32 fp_ctrl_key = in->fp_ctrl_key;
+    const u32 cube_mask = in->cube_mask;
+    const u32 shadow_mask = in->shadow_mask;
+    const u32 vtex_mask = in->vtex_mask;
+    const u32 unnorm_mask = in->unnorm_mask;
+    const u32 shader_window = in->shader_window;
+    const u32 reciprocal_w = in->reciprocal_w;
+    const u32 (*unnorm_dim)[2] = in->unnorm_dim;
+    const float* raster_scale = in->raster_scale;
+    const render_state_t rs = in->rs;
+    (void)vp_uc;
+    (void)start;
+    (void)vp_instrs;
+    (void)txl_mask;
+    (void)vp_hash;
+    (void)key;
+    (void)fp_uc;
+    (void)fp_loc;
+    (void)fp_off;
+    (void)fp_size;
+    (void)fp_ctrl_raw;
+    (void)fp_ctrl;
+    (void)fp_ctrl_key;
+    (void)cube_mask;
+    (void)shadow_mask;
+    (void)vtex_mask;
+    (void)unnorm_mask;
+    (void)shader_window;
+    (void)reciprocal_w;
+    (void)unnorm_dim; (void)raster_scale; (void)rs;
+#if defined(YZ_PERF_PROFILE)
+    const LONGLONG decompile_begin = ld_profile_qpc();
+#endif
+    rsx_vp_set_branch_base(rsx_dsp_vp_start(&g.rsx));
+    int vi = masked_layout
+        ? rsx_vp_decompile_compact_ex(
+            vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
+            vs_hlsl, vs_cap)
+        : rsx_vp_decompile_ex(
+            vp_uc, vp_instrs * 16, vtex_mask, vs_hlsl, vs_cap);
+    if (vi>0 && g_ld_pull_active &&
+        !rsx_vertex_pull_wrap(vs_hlsl,vs_cap,masked_layout?masked_layout->mask:0xFFFFu)) vi=-1;
+    u32 decompiled_constant_count = 0;
+    int fi;
+    if (ld_fp_constants_buffered()) {
+        fi = rsx_fp_decompile_shadow_ex(
+            fp_uc, fp_size, fp_ctrl, cube_mask, shadow_mask, 1, ps_hlsl,
+            ps_cap, &decompiled_constant_count);
+        if (fi > 0 &&
+            decompiled_constant_count != g.fp_constants.count)
+            fi = -1;
+        if (fi > 0 && rs.alpha_test_enable &&
+            rsx_fp_apply_alpha_test_buffered(
+                ps_hlsl, ps_cap, rs.alpha_func) < 0)
+            fi = -1;
+        if (fi > 0) {
+            const int np = rsx_fp_apply_unnorm_scale(
+                ps_hlsl, ps_cap, unnorm_mask, (u32 (*)[2])unnorm_dim, cube_mask);
+            { static int n = 0;
+              if (n++ < 8)
+                  fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
+                                  " patched=%d\n",
+                          unnorm_mask, cube_mask, unnorm_dim[0][0],
+                          unnorm_dim[0][1], np); }
+            if (np < 0) fi = -1;
+        }
+    } else {
+        fi = rsx_fp_decompile_shadow_ex(
+            fp_uc, fp_size, fp_ctrl, cube_mask, shadow_mask, 0,
+            ps_hlsl, ps_cap, NULL);
+        if (fi > 0 && rs.alpha_test_enable &&
+            rsx_fp_apply_alpha_test(
+                ps_hlsl, ps_cap, rs.alpha_func,
+                g.fp_alpha_ref) < 0)
+            fi = -1;
+        if (fi > 0 && rsx_fp_apply_unnorm_scale(
+                ps_hlsl, ps_cap, unnorm_mask,
+                (u32 (*)[2])unnorm_dim, cube_mask) < 0)
+            fi = -1;
+    }
+#if defined(YZ_PERF_PROFILE)
+    g_ld_profile.total.decompile_qpc +=
+        (u64)(ld_profile_qpc() - decompile_begin);
+#endif
+    if (fi > 0 && rsx_fp_apply_window_position_scaled(
+            ps_hlsl, ps_cap, shader_window, reciprocal_w, raster_scale[0], raster_scale[1]) < 0)
+        fi = -1;
+    *vi_out = vi;
+    *fi_out = fi;
+}
+
+/* ---- shader prefetch -------------------------------------------------------
+ * On a compile miss the frame usually holds more new shaders (Haze deck: 23,
+ * 48 and 20 in three consecutive frames). The guest has normally published
+ * the rest of the frame already, so walk the FIFO ahead of the consumer
+ * (cellGcm_fifo_lookahead) through a scratch copy of the register file and
+ * queue every predicted draw's shaders on the compile pool. Draws still take
+ * their pipeline in order; they just find most compiles finished or running.
+ * A wrong prediction only costs a background compile. The real state is
+ * restored byte for byte before the miss continues. */
+static rsx_live_draw_fifo_put_fn g_ld_fifo_source_put;
+static rsx_live_draw_fifo_lookahead_fn g_ld_fifo_source_lookahead;
+
+void rsx_live_draw_set_fifo_source(rsx_live_draw_fifo_put_fn put,
+                                   rsx_live_draw_fifo_lookahead_fn lookahead)
+{
+    g_ld_fifo_source_put = put;
+    g_ld_fifo_source_lookahead = lookahead;
+}
+
+#define LD_PREFETCH_KEYS 8192u
+static struct {
+    rsx_dispatch* saved_rsx;
+    rsx_fp_constant_block* saved_constants;
+    char* vs;
+    char* ps;
+    u64* keys;
+    u32 key_count;
+    u32 batches;
+    u32 last_put;
+    int ready;
+    int running;
+    u64 scans, words, draws, predicted, queued, disk_hits, scan_qpc;
+} g_ld_prefetch;
+
+static void ld_prefetch_method(void* user, u32 method, u32 arg)
+{
+    (void)user;
+    rsx_dispatch_method(&g.rsx, method, arg);
+}
+
+/* Returns 1 if the key was already present (or the set is full). */
+static int ld_prefetch_note_key(u64 key)
+{
+    u32 slot = (u32)(key ^ (key >> 29)) & (LD_PREFETCH_KEYS - 1u);
+    for (u32 probe = 0; probe < LD_PREFETCH_KEYS; probe++) {
+        u64* entry = &g_ld_prefetch.keys[(slot + probe) & (LD_PREFETCH_KEYS - 1u)];
+        if (*entry == key) return 1;
+        if (!*entry) {
+            if (g_ld_prefetch.key_count >= LD_PREFETCH_KEYS / 2u) return 1;
+            *entry = key;
+            g_ld_prefetch.key_count++;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void ld_prefetch_shader(u32 stage, const char* source)
+{
+    const u32 length = (u32)strlen(source);
+    const u64 hash = fnv1a(source, length, 1469598103934665603ull);
+    shader_blob_cache_t* cache = stage == 'V' ? &g.vs_blobs : &g.ps_blobs;
+    int seen = 0;
+    ID3DBlob* blob = shader_blob_cache_find(cache, source, length, hash, NULL, &seen);
+    if (!blob) {
+        blob = shader_disk_cache_load(stage, source, length, hash, NULL);
+        if (blob) {
+            shader_blob_cache_insert_accounted(cache, source, length, hash, blob, stage, seen);
+            g_ld_prefetch.disk_hits++;
+        } else if (rsx_shader_compile_pool_submit(&g_ld_compile_pool, stage, source,
+                                                  length, hash)) {
+            g_ld_prefetch.queued++;
+        }
+    }
+    if (blob) blob->lpVtbl->Release(blob);
+}
+
+static void ld_prefetch_draw(void)
+{
+    g_ld_prefetch.draws++;
+    rsx_vertex_layout_plan used_layout;
+    ld_current_vertex_layout(&used_layout);
+    const rsx_vertex_layout_plan* masked =
+        ld_vertex_mask_signature() ? &used_layout : NULL;
+    const int packed = ld_vertex_compact_payload();
+    /* The draw path enables GPU pull when packing succeeds, which is the
+     * common case; predict that. */
+    g_ld_pull_active = packed && g_ld_pull_enabled > 0 &&
+        ld_vertex_mask_signature() && !ld_geometry_cache_enabled();
+    ld_pso_inputs in;
+    if (!ld_pso_derive(masked, packed, &in) || ld_prefetch_note_key(in.key))
+        return;
+    for (u32 i = 0; i < g.n_psos; i++)
+        if (g.psos[i].key == in.key) return;
+    int vi = 0, fi = 0;
+    ld_pso_generate(&in, masked, g_ld_prefetch.vs, 256 * 1024,
+                    g_ld_prefetch.ps, 256 * 1024, &vi, &fi);
+    g_ld_prefetch.predicted++;
+    if (vi > 0) ld_prefetch_shader('V', g_ld_prefetch.vs);
+    if (fi > 0) ld_prefetch_shader('P', g_ld_prefetch.ps);
+}
+
+static void ld_prefetch_begin(void* u, const rsx_dispatch* r, u32 primitive)
+{
+    (void)u; (void)r; (void)primitive;
+    g_ld_prefetch.batches = 0;
+}
+static void ld_prefetch_batch(void* u, const rsx_dispatch* r, u32 first, u32 count)
+{
+    (void)u; (void)r; (void)first; (void)count;
+    g_ld_prefetch.batches++;
+}
+static void ld_prefetch_inline(void* u, const rsx_dispatch* r, const u8* data, u32 bytes)
+{
+    (void)u; (void)r; (void)data; (void)bytes;
+    g_ld_prefetch.batches++;
+}
+static void ld_prefetch_end(void* u, const rsx_dispatch* r)
+{
+    (void)u; (void)r;
+    if (g_ld_prefetch.batches) ld_prefetch_draw();
+    g_ld_prefetch.batches = 0;
+}
+
+static void ld_shader_prefetch(void)
+{
+    if (g_ld_prefetch.running || !g_ld_fifo_source_put || !g_ld_fifo_source_lookahead ||
+        !ld_compile_pool_on()) return;
+    if (!g_ld_prefetch.ready) {
+        g_ld_prefetch.saved_rsx = (rsx_dispatch*)malloc(sizeof(rsx_dispatch));
+        g_ld_prefetch.saved_constants =
+            (rsx_fp_constant_block*)malloc(sizeof(rsx_fp_constant_block));
+        g_ld_prefetch.vs = (char*)malloc(256 * 1024);
+        g_ld_prefetch.ps = (char*)malloc(256 * 1024);
+        g_ld_prefetch.keys = (u64*)calloc(LD_PREFETCH_KEYS, sizeof(u64));
+        g_ld_prefetch.last_put = 0xFFFFFFFFu;
+        g_ld_prefetch.ready = g_ld_prefetch.saved_rsx && g_ld_prefetch.saved_constants &&
+            g_ld_prefetch.vs && g_ld_prefetch.ps && g_ld_prefetch.keys ? 1 : -1;
+    }
+    if (g_ld_prefetch.ready < 0) return;
+    /* Nothing new published since the last walk: it already queued it all. */
+    if (g_ld_fifo_source_put() == g_ld_prefetch.last_put) return;
+    const u64 begin = ld_slow_draw_qpc();
+    g_ld_prefetch.running = 1;
+    memcpy(g_ld_prefetch.saved_rsx, &g.rsx, sizeof(rsx_dispatch));
+    memcpy(g_ld_prefetch.saved_constants, &g.fp_constants, sizeof(rsx_fp_constant_block));
+    const float saved_alpha_ref = g.fp_alpha_ref;
+    const int saved_pull_active = g_ld_pull_active;
+    const ld_pso_metadata saved_current_pso = g_ld_current_pso;
+    rsx_dispatch_sink sink = {0};
+    sink.begin = ld_prefetch_begin;
+    sink.draw_arrays = ld_prefetch_batch;
+    sink.draw_index_array = ld_prefetch_batch;
+    sink.inline_array = ld_prefetch_inline;
+    sink.end = ld_prefetch_end;
+    g.rsx.sink = sink;
+    g_ld_prefetch.batches = 0;
+    u32 put = 0;
+    g_ld_prefetch.words += g_ld_fifo_source_lookahead(ld_prefetch_method, NULL, 1u << 20, &put);
+    memcpy(&g.rsx, g_ld_prefetch.saved_rsx, sizeof(rsx_dispatch));
+    memcpy(&g.fp_constants, g_ld_prefetch.saved_constants, sizeof(rsx_fp_constant_block));
+    g.fp_alpha_ref = saved_alpha_ref;
+    g_ld_pull_active = saved_pull_active;
+    g_ld_current_pso = saved_current_pso;
+    rsx_vp_set_branch_base(rsx_dsp_vp_start(&g.rsx));
+    g_ld_prefetch.last_put = put;
+    g_ld_prefetch.scans++;
+    g_ld_prefetch.scan_qpc += ld_slow_draw_qpc() - begin;
+    g_ld_prefetch.running = 0;
+}
+
+static void ld_shader_prefetch_summary(void)
+{
+    if (g_ld_compile_pool_state <= 0) return;
+    const rsx_shader_compile_pool_stats* p = &g_ld_compile_pool.stats;
+    LARGE_INTEGER frequency;
+    QueryPerformanceFrequency(&frequency);
+    fprintf(stderr,
+            "[shader-prefetch] scans=%llu words=%llu draws=%llu predicted=%llu "
+            "queued=%llu disk=%llu scan_ms=%.1f | pool submitted=%llu dup=%llu "
+            "rejected=%llu worker=%llu taken_done=%llu waited=%llu stolen=%llu "
+            "drained=%llu\n",
+            (unsigned long long)g_ld_prefetch.scans, (unsigned long long)g_ld_prefetch.words,
+            (unsigned long long)g_ld_prefetch.draws, (unsigned long long)g_ld_prefetch.predicted,
+            (unsigned long long)g_ld_prefetch.queued, (unsigned long long)g_ld_prefetch.disk_hits,
+            frequency.QuadPart ? g_ld_prefetch.scan_qpc * 1000.0 / frequency.QuadPart : 0.0,
+            (unsigned long long)p->submitted, (unsigned long long)p->duplicates,
+            (unsigned long long)p->rejected, (unsigned long long)p->worker_compiles,
+            (unsigned long long)p->taken_done, (unsigned long long)p->taken_waited,
+            (unsigned long long)p->taken_stolen, (unsigned long long)p->drained);
+}
+
+static void ld_compile_pool_finish(void)
+{
+    if (g_ld_compile_pool_state <= 0) return;
+    ld_shader_prefetch_summary();
+    rsx_shader_compile_pool_stop(&g_ld_compile_pool);
+    rsx_shader_compile_pool_drain(&g_ld_compile_pool, ld_compile_pool_store, NULL);
+    rsx_shader_compile_pool_release(&g_ld_compile_pool);
+    g_ld_compile_pool_state = -1;
+}
+
+static ID3D12PipelineState* get_pso(
+    const rsx_vertex_layout_plan* masked_layout, int packed_payload,
+    ld_slow_draw_scope* slow_draw)
+{
+    memset(&g_ld_current_pso, 0, sizeof(g_ld_current_pso));
+    ld_pso_inputs in;
+    if (!ld_pso_derive(masked_layout, packed_payload, &in)) return NULL;
+    const u8* vp_uc = in.vp_uc;
+    const u32 start = in.start;
+    const u32 vp_instrs = in.vp_instrs;
+    const u32 txl_mask = in.txl_mask;
+    const u64 vp_hash = in.vp_hash;
+    const u64 key = in.key;
+    const u8* fp_uc = in.fp_uc;
+    const u32 fp_loc = in.fp_loc;
+    const u32 fp_off = in.fp_off;
+    const u32 fp_size = in.fp_size;
+    const u32 fp_ctrl_raw = in.fp_ctrl_raw;
+    const u32 fp_ctrl = in.fp_ctrl;
+    const u32 fp_ctrl_key = in.fp_ctrl_key;
+    const u32 cube_mask = in.cube_mask;
+    const u32 shadow_mask = in.shadow_mask;
+    const u32 vtex_mask = in.vtex_mask;
+    const u32 unnorm_mask = in.unnorm_mask;
+    const u32 shader_window = in.shader_window;
+    const u32 reciprocal_w = in.reciprocal_w;
+    const u32 (*unnorm_dim)[2] = in.unnorm_dim;
+    const float* raster_scale = in.raster_scale;
+    const render_state_t rs = in.rs;
+    (void)vp_uc;
+    (void)start;
+    (void)vp_instrs;
+    (void)txl_mask;
+    (void)vp_hash;
+    (void)key;
+    (void)fp_uc;
+    (void)fp_loc;
+    (void)fp_off;
+    (void)fp_size;
+    (void)fp_ctrl_raw;
+    (void)fp_ctrl;
+    (void)fp_ctrl_key;
+    (void)cube_mask;
+    (void)shadow_mask;
+    (void)vtex_mask;
+    (void)unnorm_mask;
+    (void)shader_window;
+    (void)reciprocal_w;
+    (void)unnorm_dim; (void)raster_scale;
 #if defined(YZ_PERF_PROFILE)
     { static int variants = -1;
       if (variants < 0) variants = getenv("RSX_PROFILE_LIGHT") == NULL;
@@ -7917,63 +8385,9 @@ static ID3D12PipelineState* get_pso(
     static char vs_hlsl[256 * 1024];
     static char ps_hlsl[256 * 1024];
     ID3D12PipelineState* pso = NULL;
-#if defined(YZ_PERF_PROFILE)
-    const LONGLONG decompile_begin = ld_profile_qpc();
-#endif
-    rsx_vp_set_branch_base(rsx_dsp_vp_start(&g.rsx));
-    int vi = masked_layout
-        ? rsx_vp_decompile_compact_ex(
-            vp_uc, vp_instrs * 16, vtex_mask, masked_layout->mask,
-            vs_hlsl, sizeof(vs_hlsl))
-        : rsx_vp_decompile_ex(
-            vp_uc, vp_instrs * 16, vtex_mask, vs_hlsl, sizeof(vs_hlsl));
-    if (vi>0 && g_ld_pull_active &&
-        !rsx_vertex_pull_wrap(vs_hlsl,sizeof vs_hlsl,masked_layout?masked_layout->mask:0xFFFFu)) vi=-1;
-    u32 decompiled_constant_count = 0;
-    int fi;
-    if (ld_fp_constants_buffered()) {
-        fi = rsx_fp_decompile_shadow_ex(
-            fp_uc, fp_size, fp_ctrl, cube_mask, shadow_mask, 1, ps_hlsl,
-            sizeof(ps_hlsl), &decompiled_constant_count);
-        if (fi > 0 &&
-            decompiled_constant_count != g.fp_constants.count)
-            fi = -1;
-        if (fi > 0 && rs.alpha_test_enable &&
-            rsx_fp_apply_alpha_test_buffered(
-                ps_hlsl, sizeof(ps_hlsl), rs.alpha_func) < 0)
-            fi = -1;
-        if (fi > 0) {
-            const int np = rsx_fp_apply_unnorm_scale(
-                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask);
-            { static int n = 0;
-              if (n++ < 8)
-                  fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
-                                  " patched=%d\n",
-                          unnorm_mask, cube_mask, unnorm_dim[0][0],
-                          unnorm_dim[0][1], np); }
-            if (np < 0) fi = -1;
-        }
-    } else {
-        fi = rsx_fp_decompile_shadow_ex(
-            fp_uc, fp_size, fp_ctrl, cube_mask, shadow_mask, 0,
-            ps_hlsl, sizeof(ps_hlsl), NULL);
-        if (fi > 0 && rs.alpha_test_enable &&
-            rsx_fp_apply_alpha_test(
-                ps_hlsl, sizeof(ps_hlsl), rs.alpha_func,
-                g.fp_alpha_ref) < 0)
-            fi = -1;
-        if (fi > 0 && rsx_fp_apply_unnorm_scale(
-                ps_hlsl, sizeof(ps_hlsl), unnorm_mask,
-                unnorm_dim, cube_mask) < 0)
-            fi = -1;
-    }
-#if defined(YZ_PERF_PROFILE)
-    g_ld_profile.total.decompile_qpc +=
-        (u64)(ld_profile_qpc() - decompile_begin);
-#endif
-    if (fi > 0 && rsx_fp_apply_window_position_scaled(
-            ps_hlsl, sizeof(ps_hlsl), shader_window, reciprocal_w, raster_scale[0], raster_scale[1]) < 0)
-        fi = -1;
+    int vi = 0, fi = 0;
+    ld_pso_generate(&in, masked_layout, vs_hlsl, sizeof(vs_hlsl),
+                    ps_hlsl, sizeof(ps_hlsl), &vi, &fi);
     /* LD_FORCE_GREEN=1: make every fragment program return solid green.
      *
      * The same trick as LD_CLEAR_TEST, applied one stage later. Clears are
@@ -11753,6 +12167,9 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
 static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
 {
     (void)user; (void)r;
+    /* Bank finished background compiles in the memory and disk caches. */
+    if (g_ld_compile_pool_state > 0)
+        rsx_shader_compile_pool_drain(&g_ld_compile_pool, ld_compile_pool_store, NULL);
     const u32 buffer_id = arg & 7u;
     g_ld_flip_requested++;
     g_ld_last_requested_buffer = buffer_id;
@@ -14500,6 +14917,7 @@ void rsx_live_draw_present(u32 buffer_id)
 
 void rsx_live_draw_shutdown(void)
 {
+    ld_compile_pool_finish();
     ld_sampler_pages_dump();
     rsx_live_draw_finish_pipeline_recipes(2000);
     rsx_fp_program_cache_destroy(g_ld_fp_program_cache);

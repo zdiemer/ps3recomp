@@ -2063,6 +2063,83 @@ int cellGcm_fifo_has_queued_work(void)
     return s_fifo_getoff != vm_read32(GCM_CONTROL_GUEST_ADDR);
 }
 
+/* Read-only walk of the published FIFO from the consumer's current packet up
+ * to PUT, for the live renderer's shader prefetch. Delivers the same 3D
+ * methods (subchannel bits included) that the walker below would mirror into
+ * the live engine, following JUMP/CALL/RET, but changes no FIFO, semaphore,
+ * report or 2D state. Call only on the consumer thread (it holds the FIFO
+ * lock while methods dispatch). Stops at a branch it cannot follow. Returns
+ * the words examined; *put_out receives the PUT that bounded the walk. */
+u32 cellGcm_fifo_put(void)
+{
+    if (!s_gcm_context_ea && !s_gcm_syscall_mode) return 0;
+    return vm_read32(GCM_CONTROL_GUEST_ADDR);
+}
+
+u32 cellGcm_fifo_lookahead(void (*method)(void* user, u32 raw_method, u32 arg),
+                           void* user, u32 max_words, u32* put_out)
+{
+    if (put_out) *put_out = 0;
+    if (!s_gcm_context_ea && !s_gcm_syscall_mode) return 0;
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR);
+    atomic_thread_fence(memory_order_acquire);
+    if (put_out) *put_out = put;
+    static int s1_3d = -1;
+    if (s1_3d < 0) {
+        const char* e = getenv("GCM_SUBCH1_3D");
+        const char* old = getenv("GCM_SUBCH1_2D");
+        s1_3d = e ? atoi(e) : (old ? !atoi(old) : 0);
+    }
+    u32 get = s_fifo_getoff, calloff = s_fifo_calloff, words = 0;
+    while (get != put && words < max_words) {
+        const u32 ea = gcm_io2ea(get);
+        if (!ea) break;
+        const u32 w = vm_read32(ea);
+        const u32 type = w >> 29;
+        words++;
+        if ((w & 0xFFFF0000u) == 0xFEAD0000u) { get += 4; continue; }
+        if (type == 1) {
+            const u32 target = w & 0x1FFFFFFCu;
+            if (!gcm_io2ea(target) || target == get) break;
+            get = target;
+            continue;
+        }
+        if ((w & 3u) == 2u) {
+            const u32 target = w & 0x1FFFFFFCu;
+            if (!gcm_io2ea(target)) break;
+            calloff = get + 4;
+            get = target;
+            continue;
+        }
+        if (w == 0x00020000u) {
+            if (!calloff) break;
+            get = calloff;
+            calloff = 0;
+            continue;
+        }
+        if (type == 0 || type == 2) {
+            const u32 count = (w >> 18) & 0x7FFu;
+            const u32 base = w & 0x1FFCu;
+            const u32 subch = (w >> 13) & 7u;
+            const int is_3d = subch == 0 || (subch == 1 && s1_3d);
+            const int semaphore = subch == 0 && (base == 0x64u || base == 0x68u || base == 0x6Cu);
+            if (is_3d && !semaphore) {
+                for (u32 i = 0; i < count; i++) {
+                    const u32 dea = gcm_io2ea(get + 4 + i * 4);
+                    if (!dea) break;
+                    const u32 m = type == 0 ? base + i * 4 : base;
+                    method(user, (subch << 13) | m, vm_read32(dea));
+                }
+            }
+            words += count;
+            get += 4 + count * 4;
+            continue;
+        }
+        get += 4;
+    }
+    return words;
+}
+
 /* BEGIN GCM VP BURST BOUNDARY: extracted by the boundary regression test. */
 static int gcm_try_vp_burst(rsx_state* state,u32 get,u32 put,u32 header)
 {
@@ -2125,7 +2202,11 @@ static void gcm_rsx_process_fifo_unlocked(gcm_slow_drain_event* diagnostic)
         gcm_slow_drain_set_reason(diagnostic,"no-context");
         return;
     }
-    if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+    if (!s_inited) {
+        rsx_state_init(&s_state);
+        s_inited = 1;
+        rsx_live_draw_set_fifo_source(cellGcm_fifo_put, cellGcm_fifo_lookahead);
+    }
     gcm_vp_burst_poll();
 
     /* Walk the FIFO exactly like the RSX: chase the guest-written `put` (an IO
