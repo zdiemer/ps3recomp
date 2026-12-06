@@ -30,7 +30,19 @@ extern "C" {
 /* Maximum concurrent PPU threads */
 #define PPU_THREAD_MAX  64
 
-/* Thread states */
+/* sys_ppu_thread_create flags (lv2). A thread created without JOINABLE is
+ * detached from the start: lv2 frees it when it exits, and joining it is
+ * EINVAL. Interrupt threads are never joinable. */
+#define SYS_PPU_THREAD_CREATE_JOINABLE   0x1
+#define SYS_PPU_THREAD_CREATE_INTERRUPT  0x2
+
+/* Thread states. A slot leaves RUNNING/DETACHED only in its own host thread's
+ * epilogue (or a join/detach after that), never from sys_ppu_thread_exit, so
+ * a slot is never handed to a new thread while the old host thread can still
+ * touch it.
+ *   RUNNING   joinable, still running
+ *   DETACHED  not joinable, still running; freed by its own epilogue
+ *   FINISHED  joinable and finished; freed by join or detach */
 #define PPU_THREAD_STATE_FREE       0
 #define PPU_THREAD_STATE_RUNNING    1
 #define PPU_THREAD_STATE_FINISHED   2
@@ -46,6 +58,7 @@ typedef struct ppu_thread_info {
     char         name[64];
     int32_t      priority;
     int64_t      exit_status;
+    int          exit_called;  /* exit_status came from sys_ppu_thread_exit */
     int          joinable;
     uint32_t     stack_addr;   /* guest stack base */
     uint32_t     stack_size;
