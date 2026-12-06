@@ -20,6 +20,7 @@ static const rsx_graphics_option rsx_graphics_options[] = {
     {"sharpening","RSX_SHARPENING","0","0..1",4,0,1},
     {"exposure","RSX_EXPOSURE","0","-2..2 stops",4,-2,2},
     {"vsync","RSX_VSYNC","auto","auto, on or off",0,0,0},
+    {"tearing","RSX_TEARING","auto","auto (only when vsync is off), on or off",0,0,0},
     {"aspect_ratio","RSX_ASPECT_RATIO","fit","fit (keep 16:9 with black bars) or stretch",0,0,0},
     {"frame_limit","RSX_MAX_FPS","30","0..240 (0 = uncapped)",5,0,240},
     {"display_mode","RSX_WINDOW_MODE","windowed","windowed, fullscreen or borderless",6,0,0},
