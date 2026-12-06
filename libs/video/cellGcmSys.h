@@ -291,6 +291,13 @@ void cellGcm_fifo_slow_drain_dump(void);
 unsigned cellGcm_fifo_kick_wait_result(unsigned ms);
 void cellGcm_fifo_kick_wait(unsigned ms);
 
+/* Current published PUT offset (0 without a GCM context). */
+u32 cellGcm_fifo_put(void);
+/* Read-only walk of published FIFO commands ahead of the consumer, for the
+ * live renderer's shader prefetch; consumer thread only. See cellGcmSys.c. */
+u32 cellGcm_fifo_lookahead(void (*method)(void* user, u32 raw_method, u32 arg),
+                           void* user, u32 max_words, u32* put_out);
+
 /* Export the final opt-in VP burst experiment counters once during orderly
  * shutdown. Periodic summaries require the file-control or profile mode. */
 void cellGcm_vp_burst_dump(void);

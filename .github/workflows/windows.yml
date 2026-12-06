@@ -194,6 +194,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_rsx_primitives.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          clang-cl /nologo /W0 /O1 /std:c17 /I include /Fe:test_shader_compile_pool.exe libs/video/tests/test_shader_compile_pool.c d3dcompiler.lib
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_shader_compile_pool.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Run condition semantics regressions
         run: |

@@ -113,6 +113,15 @@ void rsx_live_draw_method(u32 method, u32 arg);
  * end releases it, so call both around every drain. */
 void rsx_live_draw_fifo_begin(void);
 void rsx_live_draw_fifo_end(void);
+/* The FIFO owner (cellGcmSys) registers a read-only view of published
+ * commands for the shader prefetch: the current PUT, and a walk ahead of the
+ * consumer that delivers 3D methods. Without it the prefetch stays idle. */
+typedef u32 (*rsx_live_draw_fifo_put_fn)(void);
+typedef u32 (*rsx_live_draw_fifo_lookahead_fn)(
+    void (*method)(void* user, u32 raw_method, u32 arg), void* user,
+    u32 max_words, u32* put_out);
+void rsx_live_draw_set_fifo_source(rsx_live_draw_fifo_put_fn put,
+                                   rsx_live_draw_fifo_lookahead_fn lookahead);
 
 /* Feed a complete 32-word NV4097 transform-program upload burst. */
 void rsx_live_draw_vp_burst_32(const u32 words[32]);

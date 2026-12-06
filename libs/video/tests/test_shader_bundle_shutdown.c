@@ -76,6 +76,10 @@ static HANDLE WINAPI injected_thread(LPSECURITY_ATTRIBUTES attributes,
 #undef CreateThread
 #undef free
 #undef calloc
+/* The compile pool banks finished background compiles before the caches
+ * move; it owns nothing here. */
+static unsigned pool_finish_calls;
+static void ld_compile_pool_finish(void) { ++pool_finish_calls; }
 #define free tracked_free
 #include "shader_cache_release_actual.inc"
 #undef free
