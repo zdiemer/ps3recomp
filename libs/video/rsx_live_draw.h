@@ -133,6 +133,15 @@ const char* rsx_live_draw_gpu_selected(void);
 /* Nonzero when RSX_GPU named a GPU that is missing (1) or cannot run the
  * renderer (2), and the automatic choice was used instead. */
 int rsx_live_draw_gpu_fallback(void);
+/* Before init: run the RSX_GPU choice and report that GPU's label and local
+ * memory budget in bytes. Returns 0 when the budget is unavailable.
+ * RSX_GPU_BUDGET_MB (diagnostics) replaces the reported budget; 0 makes it
+ * unavailable. */
+int rsx_live_draw_probe_gpu(unsigned long long* budget, char* label, size_t cap);
+/* This process's local GPU memory use, its peak and the budget, sampled every
+ * 128 presents; nonzero once use has exceeded the budget. */
+int rsx_live_draw_gpu_memory(unsigned long long* usage, unsigned long long* peak,
+                             unsigned long long* budget);
 
 /* Feed a complete 32-word NV4097 transform-program upload burst. */
 void rsx_live_draw_vp_burst_32(const u32 words[32]);
