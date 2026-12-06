@@ -253,6 +253,10 @@ jobs:
           /tmp/test_texture_layout
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_rsx_primitives libs/video/tests/test_rsx_primitives.c
           /tmp/test_rsx_primitives
+          # Presentation rectangle: aspect-preserving fit and stretch for 16:9,
+          # 16:10, ultrawide, portrait and odd scanout sizes.
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_present_rect libs/video/tests/test_present_rect.c
+          /tmp/test_present_rect
           # The fragment-program decoder on its own: the word swap, source
           # swizzles and types, the dest mask, inline constants, which
           # register file the colour export comes from, and how many

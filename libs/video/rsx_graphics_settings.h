@@ -20,6 +20,7 @@ static const rsx_graphics_option rsx_graphics_options[] = {
     {"sharpening","RSX_SHARPENING","0","0..1",4,0,1},
     {"exposure","RSX_EXPOSURE","0","-2..2 stops",4,-2,2},
     {"vsync","RSX_VSYNC","auto","auto, on or off",0,0,0},
+    {"aspect_ratio","RSX_ASPECT_RATIO","fit","fit (keep 16:9 with black bars) or stretch",0,0,0},
     {"frame_limit","RSX_MAX_FPS","30","0..240 (0 = uncapped)",5,0,240},
     {"display_mode","RSX_WINDOW_MODE","windowed","windowed, fullscreen or borderless",6,0,0},
     {"window_size","RSX_WINDOW_SIZE","1280x720","WIDTHxHEIGHT (1..8192), independent of rendering resolution",7,0,0},
@@ -41,6 +42,7 @@ static int rsx_graphics_valid(const rsx_graphics_option* o,const char* value) {
     if (o->kind==8 && !strcmp(value,"primary")) return 1;
     if (o->kind==0) {
         if (!strcmp(o->key,"anti_aliasing")) return !strcmp(value,"off") || !strcmp(value,"fxaa");
+        if (!strcmp(o->key,"aspect_ratio")) return !strcmp(value,"fit") || !strcmp(value,"stretch");
         return !strcmp(value,"auto") || !strcmp(value,"on") || !strcmp(value,"off");
     }
     if (o->kind==3) return !strcmp(value,"follow") || !strcmp(value,"native") ||

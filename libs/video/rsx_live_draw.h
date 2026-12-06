@@ -56,6 +56,12 @@ void rsx_live_draw_set_render_reference(u32 width, u32 height);
 /* Optional square shadow atlas size. Independent shadow scaling applies to
  * all raster attachments of this exact guest extent. Call before init. */
 void rsx_live_draw_set_shadow_reference(u32 size);
+/* Presentation aspect policy (live): 0 keeps the game's aspect ratio inside
+ * the window with black bars, 1 stretches the image to the whole window. */
+void rsx_live_draw_set_aspect_stretch(int stretch);
+/* The window area (x, y, width, height) the game image occupies in an
+ * out_w x out_h client area under the current policy. */
+void rsx_live_draw_content_rect(u32 out_w, u32 out_h, u32 rect[4]);
 /* Title-owned CPU preparation flags (0..16383). Call before init and before
  * registering texture write-watch, which additionally enables bit 4096.
  * Returns zero for unsupported bits. RSX_CPU_WORK_FILE remains an optional
