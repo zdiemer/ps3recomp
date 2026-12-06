@@ -61,6 +61,10 @@ void rsx_live_draw_fifo_begin(void) {}
 void rsx_live_draw_fifo_end(void) {}
 void rsx_live_draw_set_fifo_source(rsx_live_draw_fifo_put_fn p, rsx_live_draw_fifo_lookahead_fn l)
 { (void)p; (void)l; }
+unsigned rsx_live_draw_gpu_count(void) { return 0; }
+const char* rsx_live_draw_gpu_label(unsigned i) { (void)i; return NULL; }
+const char* rsx_live_draw_gpu_selected(void) { return NULL; }
+int rsx_live_draw_gpu_fallback(void) { return 0; }
 void rsx_live_draw_set_fifo_position(u32 g, u32 p) { (void)g; (void)p; }
 void rsx_live_draw_note_inline_transfer(u32 d, u32 o, u32 v)
 { (void)d; (void)o; (void)v; }
@@ -280,7 +284,7 @@ static int ld_vertex_cache_enabled(void)
 #include <initguid.h>
 #include <d3d12.h>
 #include <d3d12sdklayers.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <d3dcompiler.h>
 #include "rsx_shader_compile_pool.h"
 #include "rsx_color_clear.h"
@@ -288,6 +292,7 @@ static int ld_vertex_cache_enabled(void)
 #include "rsx_graphics_settings.h"
 #include "rsx_postprocess.h"
 #include "rsx_present_scale.h"
+#include "rsx_adapter_select.h"
 static rsx_render_resolution g_ld_resolution;
 static u32 g_ld_reference_w, g_ld_reference_h;
 static u32 g_ld_shadow_reference;
@@ -12364,6 +12369,174 @@ static int make_depth_snapshot_pipeline(void)
     return make_depth_copy_pipeline(0) || make_depth_copy_pipeline(1) ? -1 : 0;
 }
 
+/* Render GPU (RSX_GPU): see rsx_adapter_select.h for the policy. The list
+ * and the choice are kept for the title's settings page. */
+static rsx_adapter_entry g_ld_gpu_list[RSX_ADAPTER_MAX];
+static LUID g_ld_gpu_luid[RSX_ADAPTER_MAX];
+static char g_ld_gpu_labels[RSX_ADAPTER_MAX][RSX_ADAPTER_NAME_MAX + 8];
+static unsigned g_ld_gpu_count;
+static int g_ld_gpu_chosen = -1, g_ld_gpu_fallback_reason;
+
+unsigned rsx_live_draw_gpu_count(void) { return g_ld_gpu_count; }
+const char* rsx_live_draw_gpu_label(unsigned i)
+{ return i < g_ld_gpu_count ? g_ld_gpu_labels[i] : NULL; }
+const char* rsx_live_draw_gpu_selected(void)
+{ return g_ld_gpu_chosen >= 0 ? g_ld_gpu_labels[g_ld_gpu_chosen] : NULL; }
+int rsx_live_draw_gpu_fallback(void) { return g_ld_gpu_fallback_reason; }
+
+static IDXGIAdapter1* ld_gpu_by_luid(IDXGIFactory4* factory, LUID luid)
+{
+    IDXGIAdapter1* adapter = NULL;
+    if (FAILED(factory->lpVtbl->EnumAdapterByLuid(factory, luid, &IID_IDXGIAdapter1,
+                                                  (void**)&adapter))) return NULL;
+    return adapter;
+}
+
+/* Lists adapters in high-performance order and returns the chosen one
+ * (a reference the caller releases), or NULL to keep the default adapter. */
+static IDXGIAdapter1* ld_gpu_select(IDXGIFactory4* factory)
+{
+    IDXGIFactory6* f6 = NULL;
+    factory->lpVtbl->QueryInterface(factory, &IID_IDXGIFactory6, (void**)&f6);
+    g_ld_gpu_count = 0; g_ld_gpu_chosen = -1; g_ld_gpu_fallback_reason = 0;
+    memset(g_ld_gpu_list, 0, sizeof(g_ld_gpu_list));
+    for (UINT i = 0; g_ld_gpu_count < RSX_ADAPTER_MAX; ++i) {
+        IDXGIAdapter1* adapter = NULL;
+        HRESULT hr = f6 ? f6->lpVtbl->EnumAdapterByGpuPreference(f6, i,
+                              DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, &IID_IDXGIAdapter1,
+                              (void**)&adapter)
+                        : factory->lpVtbl->EnumAdapters1(factory, i, &adapter);
+        if (hr == DXGI_ERROR_NOT_FOUND || FAILED(hr)) break;
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(adapter->lpVtbl->GetDesc1(adapter, &desc))) {
+            rsx_adapter_entry* e = &g_ld_gpu_list[g_ld_gpu_count];
+            if (!WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, e->name,
+                                     (int)sizeof(e->name), NULL, NULL) || !e->name[0])
+                snprintf(e->name, sizeof(e->name), "GPU %04X:%04X",
+                         (unsigned)desc.VendorId, (unsigned)desc.DeviceId);
+            e->software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            e->supported = SUCCEEDED(D3D12CreateDevice((IUnknown*)adapter,
+                D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, NULL));
+            e->power_rank = g_ld_gpu_count;
+            g_ld_gpu_luid[g_ld_gpu_count++] = desc.AdapterLuid;
+        }
+        adapter->lpVtbl->Release(adapter);
+    }
+    if (f6) {
+        for (UINT i = 0;; ++i) {
+            IDXGIAdapter1* adapter = NULL;
+            if (FAILED(f6->lpVtbl->EnumAdapterByGpuPreference(f6, i,
+                    DXGI_GPU_PREFERENCE_MINIMUM_POWER, &IID_IDXGIAdapter1, (void**)&adapter)))
+                break;
+            DXGI_ADAPTER_DESC1 desc;
+            if (SUCCEEDED(adapter->lpVtbl->GetDesc1(adapter, &desc)))
+                for (unsigned j = 0; j < g_ld_gpu_count; ++j)
+                    if (!memcmp(&g_ld_gpu_luid[j], &desc.AdapterLuid, sizeof(LUID)))
+                        g_ld_gpu_list[j].power_rank = i;
+            adapter->lpVtbl->Release(adapter);
+        }
+        f6->lpVtbl->Release(f6);
+    }
+    for (unsigned i = 0; i < g_ld_gpu_count; ++i) {
+        rsx_adapter_label(g_ld_gpu_list, i, g_ld_gpu_labels[i], sizeof(g_ld_gpu_labels[i]));
+        fprintf(stderr, "[gpu] adapter %u: %s%s%s\n", i + 1, g_ld_gpu_labels[i],
+                g_ld_gpu_list[i].software ? " (software)" : "",
+                g_ld_gpu_list[i].supported ? "" : " (no D3D12 feature level 11_0)");
+    }
+    const char* policy = getenv("RSX_GPU");
+    const int chosen = rsx_adapter_choose(g_ld_gpu_list, g_ld_gpu_count, policy,
+                                          &g_ld_gpu_fallback_reason);
+    if (g_ld_gpu_fallback_reason)
+        fprintf(stderr, "[gpu] \"%s\" %s; using the automatic choice\n", policy,
+                g_ld_gpu_fallback_reason == RSX_ADAPTER_FALLBACK_UNSUPPORTED ?
+                    "cannot run Direct3D 12 feature level 11_0" : "is not an available GPU");
+    if (chosen < 0) {
+        fprintf(stderr, "[gpu] no eligible hardware GPU listed; using the default adapter\n");
+        return NULL;
+    }
+    g_ld_gpu_chosen = chosen;
+    return ld_gpu_by_luid(factory, g_ld_gpu_luid[chosen]);
+}
+
+/* One line describing the device actually created, for support reports. */
+static void ld_gpu_report(IDXGIFactory4* factory, HWND hwnd)
+{
+    LUID luid = {0};
+    g.dev->lpVtbl->GetAdapterLuid(g.dev, &luid);
+    IDXGIAdapter1* adapter = ld_gpu_by_luid(factory, luid);
+    if (!adapter) return;
+    DXGI_ADAPTER_DESC1 desc; memset(&desc, 0, sizeof(desc));
+    adapter->lpVtbl->GetDesc1(adapter, &desc);
+    char name[RSX_ADAPTER_NAME_MAX];
+    if (!WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, (int)sizeof(name), NULL, NULL))
+        name[0] = 0;
+    char driver[48] = "unknown";
+    LARGE_INTEGER umd;
+    if (SUCCEEDED(adapter->lpVtbl->CheckInterfaceSupport(adapter, &IID_IDXGIDevice, &umd)))
+        snprintf(driver, sizeof(driver), "%u.%u.%u.%u",
+                 (unsigned)HIWORD(umd.HighPart), (unsigned)LOWORD(umd.HighPart),
+                 (unsigned)HIWORD(umd.LowPart), (unsigned)LOWORD(umd.LowPart));
+    static const D3D_FEATURE_LEVEL levels[] = {
+        D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_12_1, (D3D_FEATURE_LEVEL)0xc200 };
+    D3D12_FEATURE_DATA_FEATURE_LEVELS fl = {0};
+    fl.NumFeatureLevels = sizeof(levels) / sizeof(levels[0]);
+    fl.pFeatureLevelsRequested = levels;
+    unsigned level = 0;
+    if (SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_FEATURE_LEVELS,
+                                                     &fl, sizeof(fl))))
+        level = (unsigned)fl.MaxSupportedFeatureLevel;
+    D3D12_FEATURE_DATA_SHADER_MODEL sm = {0};
+    unsigned shader_model = 0;
+    for (unsigned want = 0x69; want >= 0x60; --want) {
+        sm.HighestShaderModel = (D3D_SHADER_MODEL)want;
+        if (SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_SHADER_MODEL,
+                                                         &sm, sizeof(sm)))) {
+            shader_model = (unsigned)sm.HighestShaderModel; break;
+        }
+    }
+    unsigned long long budget = 0;
+    IDXGIAdapter3* a3 = NULL;
+    if (SUCCEEDED(adapter->lpVtbl->QueryInterface(adapter, &IID_IDXGIAdapter3, (void**)&a3))) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info;
+        if (SUCCEEDED(a3->lpVtbl->QueryVideoMemoryInfo(a3, 0,
+                DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) budget = info.Budget;
+        a3->lpVtbl->Release(a3);
+    }
+    BOOL tearing = FALSE;
+    IDXGIFactory5* f5 = NULL;
+    if (SUCCEEDED(factory->lpVtbl->QueryInterface(factory, &IID_IDXGIFactory5, (void**)&f5))) {
+        if (FAILED(f5->lpVtbl->CheckFeatureSupport(f5, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                   &tearing, sizeof(tearing)))) tearing = FALSE;
+        f5->lpVtbl->Release(f5);
+    }
+    fprintf(stderr,
+        "[gpu] using %s: vendor %04X device %04X driver %s, feature level %u_%u, "
+        "shader model %u.%u, %llu MB dedicated, %llu MB shared, %llu MB budget, "
+        "%s, tearing %s\n",
+        name, (unsigned)desc.VendorId, (unsigned)desc.DeviceId, driver,
+        level >> 12, (level >> 8) & 15, shader_model >> 4, shader_model & 15,
+        (unsigned long long)desc.DedicatedVideoMemory >> 20,
+        (unsigned long long)desc.SharedSystemMemory >> 20, budget >> 20,
+        (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? "software" : "hardware",
+        tearing ? "supported" : "unsupported");
+    /* Rendering on one GPU and displaying on a monitor another GPU drives
+     * works, but Windows copies every frame across. */
+    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    int direct = 0;
+    for (UINT i = 0; !direct; ++i) {
+        IDXGIOutput* output = NULL;
+        if (FAILED(adapter->lpVtbl->EnumOutputs(adapter, i, &output))) break;
+        DXGI_OUTPUT_DESC od;
+        if (SUCCEEDED(output->lpVtbl->GetDesc(output, &od)) && od.Monitor == monitor) direct = 1;
+        output->lpVtbl->Release(output);
+    }
+    if (direct) fprintf(stderr, "[gpu] the game's display is connected to this GPU\n");
+    else fprintf(stderr, "[gpu] the game's display is connected to another GPU; "
+                         "Windows copies each frame across, which adds some latency\n");
+    adapter->lpVtbl->Release(adapter);
+}
+
 int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
                        rsx_live_guest_ptr_fn guest_fn, void* guest_user)
 {
@@ -12538,9 +12711,21 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     ld_enable_dred();
     IDXGIFactory4* factory = NULL;
     if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) return -1;
-    if (FAILED(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&g.dev))) {
+    IDXGIAdapter1* gpu = ld_gpu_select(factory);
+    HRESULT device_hr = D3D12CreateDevice((IUnknown*)gpu, D3D_FEATURE_LEVEL_11_0,
+                                          &IID_ID3D12Device, (void**)&g.dev);
+    if (FAILED(device_hr) && gpu) {
+        fprintf(stderr, "[gpu] device creation on the chosen GPU failed hr=0x%08lX; "
+                        "using the default adapter\n", (unsigned long)device_hr);
+        g_ld_gpu_chosen = -1;
+        device_hr = D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0,
+                                      &IID_ID3D12Device, (void**)&g.dev);
+    }
+    if (gpu) gpu->lpVtbl->Release(gpu);
+    if (FAILED(device_hr)) {
         factory->lpVtbl->Release(factory); return -1;
     }
+    ld_gpu_report(factory, (HWND)hwnd);
 #if defined(YZ_PERF_PROFILE)
     {
         LUID luid = {0};

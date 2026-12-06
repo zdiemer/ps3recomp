@@ -198,6 +198,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\test_shader_compile_pool.exe
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          clang-cl /nologo /W0 /D_CRT_SECURE_NO_WARNINGS /I include /Fe:test_adapter_select.exe libs/video/tests/test_adapter_select.c
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\test_adapter_select.exe
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Run condition semantics regressions
         run: |
