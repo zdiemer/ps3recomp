@@ -41,6 +41,9 @@ void rsx_live_draw_set_texture_override(rsx_live_texture_revision_fn revision,
 int  rsx_live_draw_enabled(void) { return 0; }
 void rsx_live_draw_set_render_reference(u32 w, u32 h) { (void)w; (void)h; }
 void rsx_live_draw_set_shadow_reference(u32 size) { (void)size; }
+void rsx_live_draw_set_aspect_stretch(int stretch) { (void)stretch; }
+void rsx_live_draw_content_rect(u32 out_w, u32 out_h, u32 rect[4])
+{ rect[0]=rect[1]=0; rect[2]=out_w; rect[3]=out_h; }
 int rsx_live_draw_set_cpu_work(u32 flags) { return flags <= 16383u; }
 int rsx_live_draw_set_texture_write_watch(void* base, size_t bytes)
 { (void)base; (void)bytes; return 0; }
@@ -281,6 +284,7 @@ static int ld_vertex_cache_enabled(void)
 #include "rsx_render_resolution.h"
 #include "rsx_graphics_settings.h"
 #include "rsx_postprocess.h"
+#include "rsx_present_scale.h"
 static rsx_render_resolution g_ld_resolution;
 static u32 g_ld_reference_w, g_ld_reference_h;
 static u32 g_ld_shadow_reference;
@@ -288,11 +292,27 @@ static unsigned g_ld_anisotropy=1, g_ld_aa;
 static float g_ld_mip_bias, g_ld_sharpening, g_ld_exposure;
 static int g_ld_vsync=-1;
 static rsx_postprocess g_ld_postprocess;
+/* Scanout: swap-chain buffers follow the window's client area, independent of
+ * the raster size in g_ld_resolution. The final image is copied directly when
+ * the two match, otherwise scaled into g_ld_present_scale at an aspect-fit (or
+ * stretched) rectangle. Movie frames scale through g_ld_present_stage. */
+static rsx_present_scale g_ld_present_scale;
+static ID3D12Resource* g_ld_present_stage;
+static u32 g_ld_present_stage_w, g_ld_present_stage_h;
+static u32 g_ld_swap_w, g_ld_swap_h;
+static volatile LONG g_ld_aspect_stretch;
 static BOOL g_ld_fullscreen_state;
 static int g_ld_fullscreen_requested;
 static HWND g_ld_display_hwnd;
 static int g_ld_display_focused;
 void rsx_live_draw_set_shadow_reference(u32 size) { g_ld_shadow_reference=size; }
+void rsx_live_draw_set_aspect_stretch(int stretch) { InterlockedExchange(&g_ld_aspect_stretch,stretch ? 1 : 0); }
+void rsx_live_draw_content_rect(u32 out_w, u32 out_h, u32 rect[4])
+{
+    const u32 content_w=g_ld_resolution.guest_w ? g_ld_resolution.guest_w : 1280u;
+    const u32 content_h=g_ld_resolution.guest_h ? g_ld_resolution.guest_h : 720u;
+    rsx_present_rect(out_w,out_h,content_w,content_h,InterlockedCompareExchange(&g_ld_aspect_stretch,0,0)!=0,rect);
+}
 void rsx_live_draw_set_render_reference(u32 width, u32 height)
 {
     g_ld_reference_w = width; g_ld_reference_h = height;
@@ -3120,11 +3140,60 @@ static void ld_flush(ld_flush_reason reason)
 }
 /* END RSX SLOW FLUSH WRAPPER */
 
+/* Scanout size: the window's client area (the display mode in exclusive
+ * fullscreen). Before the window has a size, the raster size. */
+static void ld_scanout_size(HWND window, u32* w, u32* h)
+{
+    RECT client;
+    if (window && GetClientRect(window,&client) && client.right>0 && client.bottom>0) {
+        *w=client.right>16384 ? 16384u : (u32)client.right;
+        *h=client.bottom>16384 ? 16384u : (u32)client.bottom;
+    } else {
+        *w=g_ld_resolution.host_w; *h=g_ld_resolution.host_h;
+    }
+}
+/* Resize the swap-chain buffers to the scanout size. The caller has fenced
+ * every use of the old backbuffers. */
+static HRESULT ld_resize_swap_buffers(void)
+{
+    u32 w,h; ld_scanout_size(g_ld_display_hwnd,&w,&h);
+    for (u32 i=0;i<LD_SWAP_BUFFERS;++i) {
+        if (g.backbuf[i]) g.backbuf[i]->lpVtbl->Release(g.backbuf[i]);
+        g.backbuf[i]=NULL;
+    }
+    HRESULT hr=g.swap->lpVtbl->ResizeBuffers(g.swap,LD_SWAP_BUFFERS,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);
+    if (SUCCEEDED(hr)) for (u32 i=0;i<LD_SWAP_BUFFERS;++i) {
+        hr=g.swap->lpVtbl->GetBuffer(g.swap,i,&IID_ID3D12Resource,(void**)&g.backbuf[i]);
+        if (FAILED(hr)) break;
+        g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.backbuf[i],NULL,rtv_handle(i));
+    }
+    if (SUCCEEDED(hr)) { g_ld_swap_w=w; g_ld_swap_h=h; }
+    return hr;
+}
+/* Follow window size changes (window_size, display mode changes, monitor
+ * moves). A minimized window keeps its buffers. */
+static int ld_refresh_scanout_size(void)
+{
+    if (!g_ld_display_hwnd || IsIconic(g_ld_display_hwnd)) return 1;
+    u32 w,h; ld_scanout_size(g_ld_display_hwnd,&w,&h);
+    if (w==g_ld_swap_w && h==g_ld_swap_h) return 1;
+    ld_flush(LD_FLUSH_PRESENT);
+    if (!g.ready) return 0;
+    const HRESULT hr=ld_resize_swap_buffers();
+    if (FAILED(hr)) {
+        fprintf(stderr,"[d3d-fail] scanout resize %ux%u hr=0x%08lX\n",w,h,(unsigned long)hr);
+        g.ready=0; return 0;
+    }
+    fprintf(stderr,"[display] scanout %ux%u\n",g_ld_swap_w,g_ld_swap_h);
+    return 1;
+}
+
 /* DXGI can change fullscreen state on focus loss/restore. Refresh only the
  * scanout buffers after the present fence; guest surfaces and internal raster
  * dimensions remain intact. DXGI's automatic Alt+Enter is disabled. */
 static int ld_refresh_display_state(void)
 {
+    if (!ld_refresh_scanout_size()) return 0;
     if (!g_ld_fullscreen_requested) return 1;
     BOOL fullscreen=FALSE;
     HRESULT hr=g.swap->lpVtbl->GetFullscreenState(g.swap,&fullscreen,NULL);
@@ -3145,17 +3214,7 @@ static int ld_refresh_display_state(void)
     if (!transitioned && fullscreen==g_ld_fullscreen_state) return 1;
     ld_flush(LD_FLUSH_PRESENT);
     if (!g.ready) return 0;
-    for (u32 i=0;i<LD_SWAP_BUFFERS;++i) {
-        if (g.backbuf[i]) g.backbuf[i]->lpVtbl->Release(g.backbuf[i]);
-        g.backbuf[i]=NULL;
-    }
-    hr=g.swap->lpVtbl->ResizeBuffers(g.swap,LD_SWAP_BUFFERS,
-        g_ld_resolution.host_w,g_ld_resolution.host_h,DXGI_FORMAT_R8G8B8A8_UNORM,0);
-    if (SUCCEEDED(hr)) for (u32 i=0;i<LD_SWAP_BUFFERS;++i) {
-        hr=g.swap->lpVtbl->GetBuffer(g.swap,i,&IID_ID3D12Resource,(void**)&g.backbuf[i]);
-        if (FAILED(hr)) break;
-        g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.backbuf[i],NULL,rtv_handle(i));
-    }
+    hr=ld_resize_swap_buffers();
     if (FAILED(hr)) {
         fprintf(stderr,"[d3d-fail] fullscreen buffer refresh hr=0x%08lX\n",(unsigned long)hr);
         g.ready=0; return 0;
@@ -11926,6 +11985,8 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     g_ld_sharpening=sharp ? (float)atof(sharp) : 0;
     g_ld_exposure=exposure ? (float)atof(exposure) : 0;
     g_ld_vsync=vsync && !strcmp(vsync,"on") ? 1 : vsync && !strcmp(vsync,"off") ? 0 : -1;
+    const char* aspect=getenv("RSX_ASPECT_RATIO");
+    InterlockedExchange(&g_ld_aspect_stretch,aspect && !strcmp(aspect,"stretch") ? 1 : 0);
     ld_present_measure_init();
 #if defined(YZ_PERF_PROFILE)
     memset(&g_ld_profile, 0, sizeof(g_ld_profile));
@@ -12090,9 +12151,10 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     g.dev->lpVtbl->CreateFence(g.dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void**)&g.fence);
     g.fence_event = CreateEventA(NULL, FALSE, FALSE, NULL);
 
-    /* swap chain bound to the runtime's HWND */
+    /* swap chain bound to the runtime's HWND, sized to its client area */
     DXGI_SWAP_CHAIN_DESC1 scd = {0};
-    scd.Width = g_ld_resolution.host_w; scd.Height = g_ld_resolution.host_h; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ld_scanout_size((HWND)hwnd, &g_ld_swap_w, &g_ld_swap_h);
+    scd.Width = g_ld_swap_w; scd.Height = g_ld_swap_h; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.BufferCount = LD_SWAP_BUFFERS; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     IDXGISwapChain1* sc1 = NULL;
@@ -12113,10 +12175,11 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
         const HRESULT fullscreen_hr=g.swap->lpVtbl->SetFullscreenState(g.swap,TRUE,NULL);
         if (SUCCEEDED(fullscreen_hr)) {
             /* Flip-model D3D12 requires ResizeBuffers after the transition.
-             * No backbuffer references have been acquired yet. Keep internal
-             * raster resolution independent of the desktop display mode. */
+             * No backbuffer references have been acquired yet. Scanout
+             * follows the display mode; the raster keeps its own size. */
+            ld_scanout_size((HWND)hwnd, &g_ld_swap_w, &g_ld_swap_h);
             const HRESULT resize_hr=g.swap->lpVtbl->ResizeBuffers(g.swap,LD_SWAP_BUFFERS,
-                g_ld_resolution.host_w,g_ld_resolution.host_h,scd.Format,0);
+                g_ld_swap_w,g_ld_swap_h,scd.Format,0);
             if (FAILED(resize_hr)) {
                 g.swap->lpVtbl->SetFullscreenState(g.swap,FALSE,NULL);
                 fprintf(stderr,"[display] fullscreen ResizeBuffers failed hr=0x%08lX\n",(unsigned long)resize_hr);
@@ -12643,6 +12706,25 @@ void rsx_live_draw_dump_present_samples(void)
     ld_vertex_worker_summary();
 }
 
+/* Raster-sized copy target for movie frames that need scaling. Created in
+ * COPY_DEST; the movie presenter fences before the next frame reuses it. */
+static int ld_present_stage_ensure(u32 w, u32 h)
+{
+    if (g_ld_present_stage && g_ld_present_stage_w == w && g_ld_present_stage_h == h) return 1;
+    if (g_ld_present_stage) { g_ld_present_stage->lpVtbl->Release(g_ld_present_stage); g_ld_present_stage = NULL; }
+    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {0}; rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = w; rd.Height = h; rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+    rd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; rd.SampleDesc.Count = 1;
+    if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&g_ld_present_stage))) {
+        g_ld_present_stage = NULL; g_ld_present_stage_w = g_ld_present_stage_h = 0;
+        return 0;
+    }
+    g_ld_present_stage_w = w; g_ld_present_stage_h = h;
+    return 1;
+}
+
 /* Present a host-decoded RGBA8 frame to the window: copy it straight into the
  * swap-chain backbuffer (both R8G8B8A8_UNORM at the swap size) and Present.
  * The frame is clamped to the backbuffer size. Call from a single thread with
@@ -12723,15 +12805,12 @@ void rsx_live_draw_present_rgba(const uint8_t* rgba, u32 w, u32 h)
 
     const u32 bbi = g.swap->lpVtbl->GetCurrentBackBufferIndex(g.swap);
     ID3D12Resource* bb = g.backbuf[bbi];
-
     D3D12_RESOURCE_BARRIER b = {0};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = bb;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
-
     D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
     dst.pResource = bb; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = 0;
     src.pResource = composite ? g.movie_upload : g.upload;
@@ -12742,8 +12821,28 @@ void rsx_live_draw_present_rgba(const uint8_t* rgba, u32 w, u32 h)
     src.PlacedFootprint.Footprint.Height = h;
     src.PlacedFootprint.Footprint.Depth = 1;
     src.PlacedFootprint.Footprint.RowPitch = pitch;
-    g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
-
+    u32 movie_rect[4];
+    rsx_present_rect(g_ld_swap_w, g_ld_swap_h, g_ld_resolution.guest_w, g_ld_resolution.guest_h,
+                     InterlockedCompareExchange(&g_ld_aspect_stretch, 0, 0) != 0, movie_rect);
+    ID3D12Resource* movie_scaled = NULL;
+    if ((w != g_ld_swap_w || h != g_ld_swap_h || movie_rect[2] != g_ld_swap_w || movie_rect[3] != g_ld_swap_h) &&
+        ld_present_stage_ensure(w, h) &&
+        rsx_present_scale_size(&g_ld_present_scale, g.dev, g_ld_swap_w, g_ld_swap_h) == 0) {
+        D3D12_TEXTURE_COPY_LOCATION stage = dst;
+        stage.pResource = g_ld_present_stage;
+        g.list->lpVtbl->CopyTextureRegion(g.list, &stage, 0, 0, 0, &src, NULL);
+        movie_scaled = rsx_present_scale_run(&g_ld_present_scale, g.dev, g.list, g_ld_present_stage,
+                                             D3D12_RESOURCE_STATE_COPY_DEST, movie_rect);
+    }
+    g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
+    if (movie_scaled) g.list->lpVtbl->CopyResource(g.list, bb, movie_scaled);
+    else {
+        if (w != g_ld_swap_w || h != g_ld_swap_h) {
+            src.PlacedFootprint.Footprint.Width = w < g_ld_swap_w ? w : g_ld_swap_w;
+            src.PlacedFootprint.Footprint.Height = h < g_ld_swap_h ? h : g_ld_swap_h;
+        }
+        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
+    }
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
@@ -13389,6 +13488,12 @@ void rsx_live_draw_present(u32 buffer_id)
                 (unsigned long long)(nb == UINT64_MAX ? 0 : nb));
         fflush(stderr);
     }
+    /* LD_FRAME_DUMP_SCANOUT=1: dumps also write the presented backbuffer
+     * (window-sized, after aspect fit/stretch), which window capture APIs
+     * cannot read from this swap chain. */
+    static int dump_scanout = -1;
+    if (dump_scanout < 0) dump_scanout = getenv("LD_FRAME_DUMP_SCANOUT") != NULL;
+    const int scanout_dump = dump_scanout && (dump_now || dump_requested);
     /* LD_RECORD=<out.mp4> (boot_main's --record): every presented frame, as
      * PPM, into an ffmpeg pipe -- ffmpeg's image2pipe reads concatenated PPMs
      * as a stream. Fragmented MP4 so a run that is killed rather than exiting
@@ -13499,15 +13604,64 @@ void rsx_live_draw_present(u32 buffer_id)
     bar[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     bar[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
     bar[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-    g.list->lpVtbl->ResourceBarrier(g.list, 2, bar);
-
-    g.list->lpVtbl->CopyResource(g.list, bb, srcimg);
-
-    bar[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
-    bar[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    bar[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    bar[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-    g.list->lpVtbl->ResourceBarrier(g.list, 2, bar);
+    u32 present_rect[4];
+    rsx_present_rect(g_ld_swap_w, g_ld_swap_h, g_ld_resolution.guest_w, g_ld_resolution.guest_h,
+                     InterlockedCompareExchange(&g_ld_aspect_stretch, 0, 0) != 0, present_rect);
+    const int present_direct = display_image.w == g_ld_swap_w && display_image.h == g_ld_swap_h &&
+        present_rect[2] == g_ld_swap_w && present_rect[3] == g_ld_swap_h;
+    ID3D12Resource* present_scaled = NULL;
+    if (!present_direct &&
+        rsx_present_scale_size(&g_ld_present_scale, g.dev, g_ld_swap_w, g_ld_swap_h) == 0)
+        present_scaled = rsx_present_scale_run(&g_ld_present_scale, g.dev, g.list, srcimg,
+                                               D3D12_RESOURCE_STATE_RENDER_TARGET, present_rect);
+    if (present_scaled) {
+        g.list->lpVtbl->ResourceBarrier(g.list, 1, &bar[1]);
+        g.list->lpVtbl->CopyResource(g.list, bb, present_scaled);
+        bar[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        bar[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        g.list->lpVtbl->ResourceBarrier(g.list, 1, &bar[1]);
+    } else {
+        g.list->lpVtbl->ResourceBarrier(g.list, 2, bar);
+        if (present_direct) g.list->lpVtbl->CopyResource(g.list, bb, srcimg);
+        else {
+            /* Scaling unavailable: show the overlapping corner rather than
+             * attempt a CopyResource between different sizes. */
+            D3D12_TEXTURE_COPY_LOCATION to = {0}, from = {0};
+            to.pResource = bb; to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            from.pResource = srcimg; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_BOX box = {0, 0, 0,
+                display_image.w < g_ld_swap_w ? display_image.w : g_ld_swap_w,
+                display_image.h < g_ld_swap_h ? display_image.h : g_ld_swap_h, 1};
+            g.list->lpVtbl->CopyTextureRegion(g.list, &to, 0, 0, 0, &from, &box);
+        }
+        bar[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        bar[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        bar[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+        bar[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        g.list->lpVtbl->ResourceBarrier(g.list, 2, bar);
+    }
+    if (scanout_dump) {
+        surface_t scanout = {0};
+        scanout.tex = bb; scanout.w = g_ld_swap_w; scanout.h = g_ld_swap_h;
+        scanout.fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+        D3D12_RESOURCE_BARRIER to = {0};
+        to.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        to.Transition.pResource = bb;
+        to.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        to.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+        to.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        g.list->lpVtbl->ResourceBarrier(g.list, 1, &to);
+        char scanout_path[MAX_PATH * 2];
+        snprintf(scanout_path, sizeof(scanout_path), "%s\\scanout_%06u.ppm", dump_dir, g_ld_frames);
+        const u64 lit = ld_dump_surface_ppm(scanout_path, &scanout);
+        to.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        to.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+        g.list->lpVtbl->ResourceBarrier(g.list, 1, &to);
+        fprintf(stderr, "[frame-dump] %s %ux%u rect=%u,%u %ux%u nonblack=%llu\n", scanout_path,
+                g_ld_swap_w, g_ld_swap_h, present_rect[0], present_rect[1], present_rect[2], present_rect[3],
+                (unsigned long long)(lit == UINT64_MAX ? 0 : lit));
+        fflush(stderr);
+    }
 
     ld_flush(LD_FLUSH_PRESENT);
     if (!g.ready) return;
@@ -14635,6 +14789,9 @@ void rsx_live_draw_shutdown(void)
     if (g.rootsig_x) g.rootsig_x->lpVtbl->Release(g.rootsig_x);
     rsx_color_clear_release(&g.color_clear);
     rsx_postprocess_destroy(&g_ld_postprocess);
+    rsx_present_scale_destroy(&g_ld_present_scale);
+    if (g_ld_present_stage) g_ld_present_stage->lpVtbl->Release(g_ld_present_stage);
+    g_ld_present_stage=NULL; g_ld_present_stage_w=g_ld_present_stage_h=0;
     if (g.swap) {
         g.swap->lpVtbl->SetFullscreenState(g.swap,FALSE,NULL);
         g.swap->lpVtbl->Release(g.swap);
