@@ -123,6 +123,17 @@ typedef u32 (*rsx_live_draw_fifo_lookahead_fn)(
 void rsx_live_draw_set_fifo_source(rsx_live_draw_fifo_put_fn put,
                                    rsx_live_draw_fifo_lookahead_fn lookahead);
 
+/* Render GPU. RSX_GPU (read at init) is "auto" (the high-performance
+ * hardware GPU), "power-saving", or one of the labels below: adapter names,
+ * with " (2)", " (3)"... on identical names. Valid after init. */
+unsigned rsx_live_draw_gpu_count(void);
+const char* rsx_live_draw_gpu_label(unsigned index);
+/* Label of the GPU in use, or NULL when the default adapter was used. */
+const char* rsx_live_draw_gpu_selected(void);
+/* Nonzero when RSX_GPU named a GPU that is missing (1) or cannot run the
+ * renderer (2), and the automatic choice was used instead. */
+int rsx_live_draw_gpu_fallback(void);
+
 /* Feed a complete 32-word NV4097 transform-program upload burst. */
 void rsx_live_draw_vp_burst_32(const u32 words[32]);
 

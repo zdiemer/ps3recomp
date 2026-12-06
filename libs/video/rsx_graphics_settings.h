@@ -25,6 +25,7 @@ static const rsx_graphics_option rsx_graphics_options[] = {
     {"display_mode","RSX_WINDOW_MODE","windowed","windowed, fullscreen or borderless",6,0,0},
     {"window_size","RSX_WINDOW_SIZE","1280x720","WIDTHxHEIGHT (1..8192), independent of rendering resolution",7,0,0},
     {"monitor","RSX_MONITOR","primary","primary or a monitor number (1..16)",8,1,16},
+    {"gpu","RSX_GPU","auto","auto, power-saving or a GPU name from the boot log",20,0,0},
 };
 static const rsx_graphics_option* rsx_graphics_find_option(const char* key) {
     for (unsigned i=0;i<sizeof(rsx_graphics_options)/sizeof(rsx_graphics_options[0]);++i)
@@ -40,6 +41,13 @@ static int rsx_graphics_valid(const rsx_graphics_option* o,const char* value) {
     }
     if (o->kind==6) return !strcmp(value,"windowed") || !strcmp(value,"fullscreen") || !strcmp(value,"borderless");
     if (o->kind==8 && !strcmp(value,"primary")) return 1;
+    if (o->kind==20) {
+        /* A GPU label: printable, and free of the INI comment characters. */
+        size_t n=0;
+        for (const unsigned char* c=(const unsigned char*)value;*c;++c,++n)
+            if (*c<0x20 || *c==0x7f || *c==';' || *c=='#') return 0;
+        return n<=135 && value[0]!=' ' && value[n-1]!=' ';
+    }
     if (o->kind==0) {
         if (!strcmp(o->key,"anti_aliasing")) return !strcmp(value,"off") || !strcmp(value,"fxaa");
         if (!strcmp(o->key,"aspect_ratio")) return !strcmp(value,"fit") || !strcmp(value,"stretch");
