@@ -3211,6 +3211,11 @@ static HRESULT ld_resize_swap_buffers(void)
 static int ld_refresh_scanout_size(void)
 {
     if (!g_ld_display_hwnd || IsIconic(g_ld_display_hwnd)) return 1;
+    /* While a minimized window is being restored it can be neither iconic nor
+     * sized yet. Keep the current buffers rather than resizing to the render
+     * size (ld_scanout_size's fallback) and back. */
+    RECT client;
+    if (!GetClientRect(g_ld_display_hwnd,&client) || client.right<=0 || client.bottom<=0) return 1;
     u32 w,h; ld_scanout_size(g_ld_display_hwnd,&w,&h);
     if (w==g_ld_swap_w && h==g_ld_swap_h) return 1;
     ld_flush(LD_FLUSH_PRESENT);
@@ -3220,7 +3225,11 @@ static int ld_refresh_scanout_size(void)
         fprintf(stderr,"[d3d-fail] scanout resize %ux%u hr=0x%08lX\n",w,h,(unsigned long)hr);
         g.ready=0; return 0;
     }
-    fprintf(stderr,"[display] scanout %ux%u\n",g_ld_swap_w,g_ld_swap_h);
+    MONITORINFOEXA monitor; monitor.cbSize=sizeof monitor;
+    if (!GetMonitorInfoA(MonitorFromWindow(g_ld_display_hwnd,MONITOR_DEFAULTTONEAREST),(MONITORINFO*)&monitor))
+        monitor.szDevice[0]=0;
+    fprintf(stderr,"[display] scanout %ux%u on %s\n",g_ld_swap_w,g_ld_swap_h,
+            monitor.szDevice[0] ? monitor.szDevice : "an unknown monitor");
     return 1;
 }
 
