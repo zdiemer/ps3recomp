@@ -303,6 +303,13 @@ static u32 g_ld_shadow_reference;
 static unsigned g_ld_anisotropy=1, g_ld_aa;
 static float g_ld_mip_bias, g_ld_sharpening, g_ld_exposure;
 static int g_ld_vsync=-1;
+/* Tearing presentation (RSX_TEARING): -1 auto, 0 off, 1 on. It is used only
+ * where DXGI allows it: a supporting system, a windowed or borderless swap
+ * chain, and sync interval 0. auto allows it only when VSync is explicitly
+ * off; on also allows it when automatic VSync presents at interval 0 under a
+ * frame limit. On a variable-refresh display these frames show as soon as
+ * they are ready without tearing; on a fixed-refresh display they can tear. */
+static int g_ld_tearing=-1, g_ld_tearing_supported;
 static rsx_postprocess g_ld_postprocess;
 /* Scanout: swap-chain buffers follow the window's client area, independent of
  * the raster size in g_ld_resolution. The final image is copied directly when
@@ -851,6 +858,22 @@ static HANDLE g_ld_present_thread_handle = NULL;
 static rsx_frame_limiter g_ld_frame_limiter;
 static UINT ld_present_sync_interval(void) {
     return g_ld_vsync<0 ? (g_ld_frame_limiter.period ? 0u : 1u) : (UINT)g_ld_vsync;
+}
+static UINT ld_present_flags(UINT interval) {
+    UINT flags=0;
+    if (!interval && g_ld_tearing_supported && !g_ld_fullscreen_state &&
+        (g_ld_tearing==1 || (g_ld_tearing<0 && g_ld_vsync==0)))
+        flags=DXGI_PRESENT_ALLOW_TEARING;
+    static UINT reported=~0u;
+    if (flags!=reported) {
+        fprintf(stderr,"[display] presenting %s (sync interval %u)\n",
+                flags ? "with tearing" : "without tearing",interval);
+        reported=flags;
+    }
+    return flags;
+}
+static UINT ld_swap_chain_flags(void) {
+    return g_ld_tearing_supported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0;
 }
 static u64 g_ld_frame_limit_wait_ticks;
 static void ld_present_measure_dump(void);
@@ -3173,7 +3196,8 @@ static HRESULT ld_resize_swap_buffers(void)
         if (g.backbuf[i]) g.backbuf[i]->lpVtbl->Release(g.backbuf[i]);
         g.backbuf[i]=NULL;
     }
-    HRESULT hr=g.swap->lpVtbl->ResizeBuffers(g.swap,LD_SWAP_BUFFERS,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,0);
+    HRESULT hr=g.swap->lpVtbl->ResizeBuffers(g.swap,LD_SWAP_BUFFERS,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,
+        ld_swap_chain_flags());
     if (SUCCEEDED(hr)) for (u32 i=0;i<LD_SWAP_BUFFERS;++i) {
         hr=g.swap->lpVtbl->GetBuffer(g.swap,i,&IID_ID3D12Resource,(void**)&g.backbuf[i]);
         if (FAILED(hr)) break;
@@ -12842,6 +12866,25 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
     scd.Width = g_ld_swap_w; scd.Height = g_ld_swap_h; scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     scd.SampleDesc.Count = 1; scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     scd.BufferCount = LD_SWAP_BUFFERS; scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    {
+        BOOL tearing = FALSE;
+        IDXGIFactory5* f5 = NULL;
+        if (SUCCEEDED(factory->lpVtbl->QueryInterface(factory, &IID_IDXGIFactory5, (void**)&f5))) {
+            if (FAILED(f5->lpVtbl->CheckFeatureSupport(f5, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                                                       &tearing, sizeof(tearing)))) tearing = FALSE;
+            f5->lpVtbl->Release(f5);
+        }
+        g_ld_tearing_supported = tearing != FALSE;
+        const char* policy = getenv("RSX_TEARING");
+        g_ld_tearing = policy && !strcmp(policy, "on") ? 1 : policy && !strcmp(policy, "off") ? 0 : -1;
+        fprintf(stderr, "[display] tearing %s, policy %s\n",
+                g_ld_tearing_supported ? "supported" : "unsupported",
+                g_ld_tearing == 1 ? "on" : g_ld_tearing == 0 ? "off" : "auto");
+        if (g_ld_tearing == 1 && !g_ld_tearing_supported)
+            fprintf(stderr, "[display] tearing was requested but this system cannot present with it; "
+                            "frames wait for composition instead\n");
+    }
+    scd.Flags = ld_swap_chain_flags();
     IDXGISwapChain1* sc1 = NULL;
     if (FAILED(factory->lpVtbl->CreateSwapChainForHwnd(factory, (IUnknown*)g.queue,
             (HWND)hwnd, &scd, NULL, NULL, &sc1))) {
@@ -12864,7 +12907,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
              * follows the display mode; the raster keeps its own size. */
             ld_scanout_size((HWND)hwnd, &g_ld_swap_w, &g_ld_swap_h);
             const HRESULT resize_hr=g.swap->lpVtbl->ResizeBuffers(g.swap,LD_SWAP_BUFFERS,
-                g_ld_swap_w,g_ld_swap_h,scd.Format,0);
+                g_ld_swap_w,g_ld_swap_h,scd.Format,scd.Flags);
             if (FAILED(resize_hr)) {
                 g.swap->lpVtbl->SetFullscreenState(g.swap,FALSE,NULL);
                 fprintf(stderr,"[display] fullscreen ResizeBuffers failed hr=0x%08lX\n",(unsigned long)resize_hr);
@@ -13542,8 +13585,9 @@ void rsx_live_draw_present_rgba(const uint8_t* rgba, u32 w, u32 h)
     if (!g.ready) goto movie_present_done;
     {
         g_ld_frame_limit_wait_ticks += rsx_frame_limiter_wait(&g_ld_frame_limiter);
+        const UINT interval = ld_present_sync_interval();
         const HRESULT present_hr = g.swap->lpVtbl->Present(g.swap,
-            ld_present_sync_interval(), 0);
+            interval, ld_present_flags(interval));
         if (SUCCEEDED(present_hr))
             ld_present_measure_record(g_ld_frames);
         else {
@@ -14359,8 +14403,9 @@ void rsx_live_draw_present(u32 buffer_id)
     if (!g.ready) return;
     {
         g_ld_frame_limit_wait_ticks += rsx_frame_limiter_wait(&g_ld_frame_limiter);
+        const UINT interval = ld_present_sync_interval();
         const HRESULT present_hr = g.swap->lpVtbl->Present(g.swap,
-            ld_present_sync_interval(), 0);
+            interval, ld_present_flags(interval));
         if (SUCCEEDED(present_hr)) {
             ld_present_measure_record(g_ld_frames + 1u);
             ld_sampler_pages_record(g_ld_frames + 1u);
