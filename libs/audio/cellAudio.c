@@ -77,6 +77,14 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
   DEFINE_AUDIO_GUID(ps3r_IID_IMMDeviceEnumerator,  0xA95664D2,0x9614,0x4F35,0xA7,0x46,0xDE,0x8D,0xB6,0x36,0x17,0xE6);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioClient,         0x1CB9AD4C,0xDBFA,0x4c32,0xB1,0x78,0xC2,0xF5,0x68,0xA7,0x03,0xB2);
   DEFINE_AUDIO_GUID(ps3r_IID_IAudioRenderClient,   0xF294ACFC,0x3146,0x4483,0xA7,0xBF,0xAD,0xDC,0xA7,0xC2,0x60,0xE2);
+  DEFINE_AUDIO_GUID(ps3r_IID_IMMNotificationClient, 0x7991EEC9,0x7E89,0x4D85,0x83,0x90,0x6C,0x70,0x3C,0xEC,0x60,0xC0);
+  DEFINE_AUDIO_GUID(ps3r_IID_IUnknownAudio,        0x00000000,0x0000,0x0000,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46);
+  #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+    #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
+  #endif
+  #ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
+    #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+  #endif
 
   /* Map to the names used in the code */
   #define IID_IMMDeviceEnumerator  ps3r_IID_IMMDeviceEnumerator
@@ -249,96 +257,84 @@ static IAudioRenderClient*  s_wasapi_render = NULL;
 static HANDLE               s_wasapi_event  = NULL;
 static UINT32               s_wasapi_buf_frames = 0;
 
-static int audio_backend_init(void)
+/* Output-device recovery: default-device changes, headset unplug/replug,
+ * sleep/resume. Only the thread that owns the backend touches it --
+ * cellAudioInit opens it, the mixing thread reopens it, and
+ * audio_backend_shutdown runs after the mixing thread has stopped. The
+ * notification client, called on a system thread, only raises flags. */
+static volatile LONG        s_wasapi_default_changed = 0;
+static volatile LONG        s_wasapi_devices_changed = 0;
+static IMMDeviceEnumerator* s_wasapi_notify_enumerator = NULL;
+static ULONGLONG            s_wasapi_retry_at = 0;
+static unsigned             s_wasapi_failures = 0;
+static int                  s_wasapi_was_open = 0;
+static WCHAR                s_wasapi_device_id[256];   /* endpoint now open */
+
+/* Whether the endpoint ID of the current default render device is `id`. */
+static int audio_default_is(const WCHAR* id)
 {
-    HRESULT hr;
-
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
-        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
-        return -1;
-    }
-
     IMMDeviceEnumerator* enumerator = NULL;
-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
-                          &IID_IMMDeviceEnumerator, (void**)&enumerator);
-    if (FAILED(hr)) {
-        printf("[cellAudio] Failed to create device enumerator: 0x%08lX\n", hr);
-        return -1;
-    }
-
     IMMDevice* device = NULL;
-    hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender,
-                                                      eConsole, &device);
-    enumerator->lpVtbl->Release(enumerator);
-    if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get default audio endpoint: 0x%08lX\n", hr);
-        return -1;
-    }
-
-    hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
-                                   NULL, (void**)&s_wasapi_client);
-    device->lpVtbl->Release(device);
-    if (FAILED(hr)) {
-        printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
-        return -1;
-    }
-
-    WAVEFORMATEX wfx;
-    wfx.wFormatTag      = WAVE_FORMAT_IEEE_FLOAT;
-    wfx.nChannels       = 2;
-    wfx.nSamplesPerSec  = CELL_AUDIO_SAMPLE_RATE;
-    wfx.wBitsPerSample  = 32;
-    wfx.nBlockAlign     = wfx.nChannels * (wfx.wBitsPerSample / 8);
-    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
-    wfx.cbSize          = 0;
-
-    /* Request event-driven mode with a ~20ms buffer */
-    REFERENCE_TIME buf_duration = 200000; /* 20ms in 100ns units */
-    s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
-
-    hr = s_wasapi_client->lpVtbl->Initialize(
-        s_wasapi_client,
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-        buf_duration, 0, &wfx, NULL);
-
-    if (FAILED(hr)) {
-        /* Fallback: try without event callback */
-        hr = s_wasapi_client->lpVtbl->Initialize(
-            s_wasapi_client,
-            AUDCLNT_SHAREMODE_SHARED,
-            0, buf_duration, 0, &wfx, NULL);
-        if (FAILED(hr)) {
-            printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
-            s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-            s_wasapi_client = NULL;
-            CloseHandle(s_wasapi_event);
-            s_wasapi_event = NULL;
-            return -1;
+    LPWSTR current = NULL;
+    int same = 0;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                   &IID_IMMDeviceEnumerator, (void**)&enumerator))) {
+        if (SUCCEEDED(enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device))) {
+            if (SUCCEEDED(device->lpVtbl->GetId(device, &current))) {
+                same = id[0] && !wcscmp(current, id);
+                CoTaskMemFree(current);
+            }
+            device->lpVtbl->Release(device);
         }
-        CloseHandle(s_wasapi_event);
-        s_wasapi_event = NULL;
-    } else {
-        s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
+        enumerator->lpVtbl->Release(enumerator);
     }
-
-    s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
-
-    hr = s_wasapi_client->lpVtbl->GetService(
-        s_wasapi_client, &IID_IAudioRenderClient, (void**)&s_wasapi_render);
-    if (FAILED(hr)) {
-        printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
-        s_wasapi_client = NULL;
-        return -1;
-    }
-
-    s_wasapi_client->lpVtbl->Start(s_wasapi_client);
-    return 0;
+    return same;
 }
 
-static void audio_backend_shutdown(void)
+static HRESULT STDMETHODCALLTYPE audio_notify_query(IMMNotificationClient* self, REFIID riid, void** out)
+{
+    if (!out) return E_POINTER;
+    if (!memcmp(riid, &ps3r_IID_IUnknownAudio, sizeof(GUID)) ||
+        !memcmp(riid, &ps3r_IID_IMMNotificationClient, sizeof(GUID))) {
+        *out = self;
+        return S_OK;
+    }
+    *out = NULL;
+    return E_NOINTERFACE;
+}
+/* A static object: reference counting has nothing to free. */
+static ULONG STDMETHODCALLTYPE audio_notify_reference(IMMNotificationClient* self) { (void)self; return 1; }
+static HRESULT STDMETHODCALLTYPE audio_notify_state(IMMNotificationClient* self, LPCWSTR id, DWORD state)
+{
+    (void)self; (void)id; (void)state;
+    InterlockedExchange(&s_wasapi_devices_changed, 1);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE audio_notify_device(IMMNotificationClient* self, LPCWSTR id)
+{
+    (void)self; (void)id;
+    InterlockedExchange(&s_wasapi_devices_changed, 1);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE audio_notify_default(IMMNotificationClient* self, EDataFlow flow, ERole role, LPCWSTR id)
+{
+    (void)self; (void)id;
+    if (flow == eRender && role == eConsole) InterlockedExchange(&s_wasapi_default_changed, 1);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE audio_notify_property(IMMNotificationClient* self, LPCWSTR id, const PROPERTYKEY key)
+{
+    (void)self; (void)id; (void)key;
+    return S_OK;
+}
+static IMMNotificationClientVtbl s_audio_notify_vtbl = {
+    audio_notify_query, audio_notify_reference, audio_notify_reference,
+    audio_notify_state, audio_notify_device, audio_notify_device,
+    audio_notify_default, audio_notify_property
+};
+static IMMNotificationClient s_audio_notify = { &s_audio_notify_vtbl };
+
+static void audio_backend_release(void)
 {
     if (s_wasapi_client) {
         s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
@@ -355,6 +351,186 @@ static void audio_backend_shutdown(void)
         CloseHandle(s_wasapi_event);
         s_wasapi_event = NULL;
     }
+    s_wasapi_buf_frames = 0;
+}
+
+/* Open the current default render endpoint. COM must already be initialized
+ * on the calling thread. Every failure releases what it created. */
+static int audio_backend_open(int quiet)
+{
+    const char* step = "create device enumerator";
+    IMMDeviceEnumerator* enumerator = NULL;
+    IMMDevice* device = NULL;
+    HRESULT hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                  &IID_IMMDeviceEnumerator, (void**)&enumerator);
+    if (SUCCEEDED(hr)) {
+        step = "get default audio endpoint";
+        hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device);
+        enumerator->lpVtbl->Release(enumerator);
+    }
+    if (SUCCEEDED(hr)) {
+        LPWSTR id = NULL;
+        s_wasapi_device_id[0] = 0;
+        if (SUCCEEDED(device->lpVtbl->GetId(device, &id))) {
+            wcsncpy(s_wasapi_device_id, id, sizeof(s_wasapi_device_id) / sizeof(WCHAR) - 1);
+            s_wasapi_device_id[sizeof(s_wasapi_device_id) / sizeof(WCHAR) - 1] = 0;
+            CoTaskMemFree(id);
+        }
+        step = "activate audio client";
+        hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
+                                       NULL, (void**)&s_wasapi_client);
+        device->lpVtbl->Release(device);
+    }
+    if (SUCCEEDED(hr)) {
+        WAVEFORMATEX wfx;
+        wfx.wFormatTag      = WAVE_FORMAT_IEEE_FLOAT;
+        wfx.nChannels       = 2;
+        wfx.nSamplesPerSec  = CELL_AUDIO_SAMPLE_RATE;
+        wfx.wBitsPerSample  = 32;
+        wfx.nBlockAlign     = wfx.nChannels * (wfx.wBitsPerSample / 8);
+        wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+        wfx.cbSize          = 0;
+        /* ~20 ms, event driven. Let the shared engine convert to the device's
+         * mix format (a 44.1 kHz or mono headset), then fall back to the
+         * plain requests older systems accept. */
+        const REFERENCE_TIME buf_duration = 200000;
+        const DWORD convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        const DWORD attempts[] = {
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK | convert, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, convert, 0
+        };
+        step = "initialize";
+        for (unsigned i = 0; i < sizeof(attempts) / sizeof(attempts[0]); i++) {
+            hr = s_wasapi_client->lpVtbl->Initialize(s_wasapi_client, AUDCLNT_SHAREMODE_SHARED,
+                                                     attempts[i], buf_duration, 0, &wfx, NULL);
+            if (SUCCEEDED(hr)) {
+                if (attempts[i] & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) {
+                    s_wasapi_event = CreateEventW(NULL, FALSE, FALSE, NULL);
+                    step = "set event handle";
+                    hr = s_wasapi_event ? s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event)
+                                        : HRESULT_FROM_WIN32(GetLastError());
+                }
+                break;
+            }
+        }
+    }
+    if (SUCCEEDED(hr)) {
+        step = "get buffer size";
+        hr = s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "get render client";
+        hr = s_wasapi_client->lpVtbl->GetService(s_wasapi_client, &IID_IAudioRenderClient,
+                                                 (void**)&s_wasapi_render);
+    }
+    if (SUCCEEDED(hr)) {
+        step = "start";
+        hr = s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+    }
+    if (FAILED(hr)) {
+        if (!quiet) fprintf(stderr, "[cellAudio] Output device: cannot %s (0x%08lX)\n", step, (unsigned long)hr);
+        audio_backend_release();
+        return -1;
+    }
+    s_wasapi_was_open = 1;
+    return 0;
+}
+
+static int audio_backend_init(void)
+{
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
+        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
+        return -1;
+    }
+    return audio_backend_open(0);
+}
+
+static void audio_backend_shutdown(void)
+{
+    audio_backend_release();
+}
+
+/* Mixing thread: watch for default-device changes and device arrivals. */
+static void audio_backend_watch(int enable)
+{
+    if (enable && !s_wasapi_notify_enumerator) {
+        IMMDeviceEnumerator* enumerator = NULL;
+        if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+                                       &IID_IMMDeviceEnumerator, (void**)&enumerator))) {
+            if (SUCCEEDED(enumerator->lpVtbl->RegisterEndpointNotificationCallback(enumerator, &s_audio_notify)))
+                s_wasapi_notify_enumerator = enumerator;
+            else
+                enumerator->lpVtbl->Release(enumerator);
+        }
+    } else if (!enable && s_wasapi_notify_enumerator) {
+        s_wasapi_notify_enumerator->lpVtbl->UnregisterEndpointNotificationCallback(s_wasapi_notify_enumerator, &s_audio_notify);
+        s_wasapi_notify_enumerator->lpVtbl->Release(s_wasapi_notify_enumerator);
+        s_wasapi_notify_enumerator = NULL;
+    }
+}
+
+/* The open device stopped working (AUDCLNT_E_DEVICE_INVALIDATED after an
+ * unplug or sleep, ...): release it and try the current default at once. */
+static void audio_backend_lost(HRESULT hr)
+{
+    fprintf(stderr, "[cellAudio] Output device lost (0x%08lX); pacing on the clock until one is available\n",
+            (unsigned long)hr);
+    audio_backend_release();
+    s_wasapi_failures = 0;
+    s_wasapi_retry_at = 0;
+}
+
+/* Mixing thread, once per loop: reopen after a default-device change, or
+ * retry a missing device (at once after a device notification, otherwise
+ * once a second). Opening takes a few milliseconds; the clock pacing in the
+ * mixing loop drops the backlog instead of replaying it. */
+static void audio_backend_recover(void)
+{
+    const LONG default_changed = InterlockedExchange(&s_wasapi_default_changed, 0);
+    const LONG devices_changed = InterlockedExchange(&s_wasapi_devices_changed, 0);
+    /* AUDIO_DEVICE_LOSS_TEST=<seconds>[:<outage seconds>]: treat the device
+     * as lost on that period, and optionally unavailable for the outage, to
+     * exercise recovery without changing system settings. */
+    static double loss_period = -1, loss_outage = 0;
+    static ULONGLONG next_loss = 0, outage_until = 0;
+    if (loss_period < 0) {
+        const char* e = getenv("AUDIO_DEVICE_LOSS_TEST");
+        loss_period = e ? atof(e) : 0;
+        const char* colon = e ? strchr(e, ':') : NULL;
+        loss_outage = colon ? atof(colon + 1) : 0;
+        if (loss_period > 0)
+            fprintf(stderr, "[cellAudio] simulating output device loss every %.1f s (%.1f s outage)\n", loss_period, loss_outage);
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (loss_period > 0 && s_wasapi_client) {
+        if (!next_loss) next_loss = now + (ULONGLONG)(loss_period * 1000);
+        else if (now >= next_loss) {
+            next_loss = now + (ULONGLONG)(loss_period * 1000);
+            outage_until = now + (ULONGLONG)(loss_outage * 1000);
+            audio_backend_lost(AUDCLNT_E_DEVICE_INVALIDATED);
+            return;
+        }
+    }
+    if (s_wasapi_client) {
+        /* Windows can report one change more than once; keep a device that
+         * is already the default. */
+        if (!default_changed || audio_default_is(s_wasapi_device_id)) return;
+        fprintf(stderr, "[cellAudio] Default output device changed; reopening\n");
+        audio_backend_release();
+    } else if (!default_changed && !devices_changed && now < s_wasapi_retry_at) {
+        return;
+    }
+    const int was_open = s_wasapi_was_open;
+    if (now >= outage_until && audio_backend_open(s_wasapi_failures > 0) == 0) {
+        fprintf(stderr, "[cellAudio] Output device %s (%u-frame buffer)\n",
+                was_open ? "restored" : "opened", (unsigned)s_wasapi_buf_frames);
+        s_wasapi_failures = 0;
+        return;
+    }
+    s_wasapi_failures++;
+    if (s_wasapi_failures == 1 || s_wasapi_failures % 60 == 0)
+        fprintf(stderr, "[cellAudio] No output device available (attempt %u); retrying every second\n", s_wasapi_failures);
+    s_wasapi_retry_at = now + 1000;
 }
 
 static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
@@ -370,7 +546,7 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
     }
 
     UINT32 padding = 0;
-    s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+    if (FAILED(s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding))) return;
 
     UINT32 available = s_wasapi_buf_frames - padding;
     if (num_samples > available) {
@@ -395,10 +571,8 @@ static int audio_backend_room(void)
     UINT32 padding = 0;
     const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
     if (FAILED(hr)) {
-        /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
-         * change, sleep, ...): pace on the clock rather than spin. */
-        static int _n = 0; if (_n++ < 4)
-            fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+        /* Device gone: pace on the clock rather than spin, and reopen. */
+        audio_backend_lost(hr);
         return -1;
     }
     return (int)(s_wasapi_buf_frames - padding);
@@ -574,11 +748,30 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
      * With no device, pace on the performance counter instead. */
     LARGE_INTEGER qf, q0; QueryPerformanceFrequency(&qf); QueryPerformanceCounter(&q0);
     unsigned long long blocks = 0;
+#if AUDIO_BACKEND_WASAPI
+    /* This thread reopens the output device after it is lost or changed. */
+    /* COM stays initialized for the thread's life: the device it opens is
+     * released by audio_backend_shutdown after this thread has stopped. */
+    (void)CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    audio_backend_watch(1);
+#endif
+    int clock_paced = 0;
     while (s_mix_thread_running) {
+#if AUDIO_BACKEND_WASAPI
+        audio_backend_recover();
+#endif
         const int room = audio_backend_room();
-        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+        if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { clock_paced = 0; audio_backend_wait(); continue; }
+        if (room >= 0) clock_paced = 0;
         if (room < 0) {
             LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            /* Entering clock pacing (device lost): start from now, not from
+             * where the device clock left the count. */
+            if (!clock_paced) {
+                clock_paced = 1;
+                q0.QuadPart = now.QuadPart -
+                    (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
+            }
             const long long due = q0.QuadPart +
                 (long long)(blocks * CELL_AUDIO_BLOCK_SAMPLES * qf.QuadPart / CELL_AUDIO_SAMPLE_RATE);
             if (now.QuadPart < due) { Sleep(1); continue; }
@@ -625,6 +818,9 @@ static unsigned __stdcall audio_mix_thread_func(void* arg)
         audio_notify_event_queues();
     }
 
+#if AUDIO_BACKEND_WASAPI
+    audio_backend_watch(0);
+#endif
     printf("[cellAudio] Mixing thread stopped\n");
     return 0;
 }
