@@ -86,27 +86,33 @@ static int rsx_vertex_pull_pack(rsx_vertex_pull_payload* out,
 }
 
 /* Shared by the real vertex shader and GPU decoder readback tests. Explicit
- * integer reconstruction matches the CPU's endian and half-denormal policy. */
+ * integer reconstruction matches the CPU's endian and half-denormal policy.
+ * Every wrapped vertex shader inlines rsx_pull once per attribute, so its size
+ * dominates first-use shader compilation: load the attribute's bytes once,
+ * then decode all four lanes per format as vectors. Loads stay within the
+ * needed dwords plus the packer's four padding bytes (the payload is bound as
+ * a root SRV, which has no bounds checking). */
 static const char rsx_vertex_pull_hlsl[] =
 "ByteAddressBuffer rsx_pull_data:register(t20);\n"
-"uint pull_le32(uint a){uint s=(a&3u)*8u;uint lo=rsx_pull_data.Load(a&~3u);"
-"return s?((lo>>s)|(rsx_pull_data.Load((a&~3u)+4u)<<(32u-s))):lo;}\n"
-"uint pull_be32(uint a){uint x=pull_le32(a);return (x>>24)|((x>>8)&65280u)|((x<<8)&16711680u)|(x<<24);}\n"
-"uint pull_be16(uint a){uint x=pull_le32(a);return ((x&255u)<<8)|((x>>8)&255u);}\n"
-"float4 rsx_pull(uint vertex,uint attr){uint at=attr*48u;uint4 m=rsx_pull_data.Load4(at);"
-"if(!m.w)return asfloat(rsx_pull_data.Load4(at+32u));"
-"uint2 r=rsx_pull_data.Load2(768u+vertex*8u);uint a=m.x+(((r.x+r.y)&1048575u)-m.z)*m.y;"
-"uint n=rsx_pull_data.Load(at+16u);float4 v=float4(0,0,0,1);"
-"if(m.w==6u){uint x=pull_be32(a);int sx=(int)(x<<21)>>21;int sy=(int)(x<<10)>>21;int sz=(int)x>>22;"
+"uint4 pull_bswap(uint4 x){return (x>>24)|((x>>8)&65280u)|((x<<8)&16711680u)|(x<<24);}\n"
+"float4 rsx_pull(uint vertex,uint attr){uint at=attr*48u;uint4 m=rsx_pull_data.Load4(at);\n"
+"if(!m.w)return asfloat(rsx_pull_data.Load4(at+32u));\n"
+"uint2 r=rsx_pull_data.Load2(768u+vertex*8u);uint a=m.x+(((r.x+r.y)&1048575u)-m.z)*m.y;\n"
+"uint n=rsx_pull_data.Load(at+16u);uint t=m.w;\n"
+"uint nb=t==6u?4u:n*(t==2u?4u:(t==4u||t==7u?1u:2u));uint s=(a&3u)*8u;uint b=a&~3u;uint nd=((a&3u)+nb+3u)>>2;\n"
+"uint4 l=uint4(rsx_pull_data.Load(b),0u,0u,0u);uint l4=0u;\n"
+"[branch]if(nd>1u){l.yzw=rsx_pull_data.Load3(b+4u);[branch]if(nd>4u)l4=rsx_pull_data.Load(b+16u);}\n"
+"uint4 w=s?((l>>s)|(uint4(l.yzw,l4)<<(32u-s))):l;\n"
+"if(t==6u){uint x=pull_bswap(w).x;int sx=(int)(x<<21)>>21;int sy=(int)(x<<10)>>21;int sz=(int)x>>22;\n"
 "return float4((float)sx/1023.0,(float)sy/1023.0,(float)sz/511.0,1);}\n"
-"[unroll]for(uint i=0;i<4u;++i){if(i<n){"
-"if(m.w==2u)v[i]=asfloat(pull_be32(a+i*4u));"
-"else if(m.w==3u){uint h=pull_be16(a+i*2u);uint e=(h>>10)&31u;uint f=h&1023u;"
-"uint bits=((h&32768u)<<16)|(e==0u?0u:(e==31u?2139095040u|(f<<13):((e+112u)<<23)|(f<<13)));v[i]=asfloat(bits);}"
-"else if(m.w==4u)v[i]=(float)(pull_le32(a+i)&255u)/255.0;"
-"else if(m.w==7u)v[i]=(float)(pull_le32(a+i)&255u);"
-"else {int s=(int)(pull_be16(a+i*2u)<<16)>>16;v[i]=m.w==1u?(float)s/32767.0:(float)s;}"
-"}}return v;}\n";
+"float4 c;\n"
+"if(t==2u)c=asfloat(pull_bswap(w));\n"
+"else if(t==4u||t==7u){float4 f=(float4)((w.xxxx>>uint4(0u,8u,16u,24u))&255u);c=t==4u?f/255.0:f;}\n"
+"else{uint4 hw=(uint4(w.xx,w.yy)>>uint4(0u,16u,0u,16u))&65535u;uint4 h=((hw&255u)<<8)|(hw>>8);\n"
+"if(t==3u){uint4 e=(h>>10)&31u;uint4 f=h&1023u;\n"
+"c=asfloat(((h&32768u)<<16)|(e==0u?0u:(e==31u?2139095040u|(f<<13):((e+112u)<<23)|(f<<13))));}\n"
+"else{float4 v=(float4)((int4)(h<<16)>>16);c=t==1u?v/32767.0:v;}}\n"
+"return uint4(0u,1u,2u,3u)<n?c:float4(0,0,0,1);}\n";
 
 static int rsx_vertex_pull_wrap(char* shader,u32 capacity,u32 mask)
 {
