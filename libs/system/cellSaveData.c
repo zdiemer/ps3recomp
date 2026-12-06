@@ -35,15 +35,22 @@
 #  include <io.h>
 #  include <direct.h>
 #  define HOST_MKDIR(p) _mkdir(p)
+#  define HOST_RMDIR(p) _rmdir(p)
+#  define HOST_FSYNC(fp) _commit(_fileno(fp))
 #  define HOST_STAT     _stat64
 #  define HOST_STAT_T   struct __stat64
+#  define SAVE_TLS      __declspec(thread)
 #else
 #  include <unistd.h>
+#  include <fcntl.h>
 #  include <dirent.h>
 #  include <sys/types.h>
 #  define HOST_MKDIR(p) mkdir(p, 0755)
+#  define HOST_RMDIR(p) rmdir(p)
+#  define HOST_FSYNC(fp) fsync(fileno(fp))
 #  define HOST_STAT     stat
 #  define HOST_STAT_T   struct stat
+#  define SAVE_TLS      __thread
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -134,6 +141,286 @@ static int dir_has_save(const char* path)
     snprintf(sfo, sizeof(sfo), "%s/PARAM.SFO", path);
     HOST_STAT_T st;
     return HOST_STAT(sfo, &st) == 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Whole-save transactions
+ *
+ * A save writes several files -- Haze keeps its profile and every checkpoint
+ * in one directory, rewritten on each checkpoint -- and used to write each in
+ * place with a truncating open. A crash, power loss or full disk part way
+ * through left a mix of old and new files, or a truncated one, and the
+ * previous save was gone. Now a save session works on a copy:
+ *
+ *   DIR.new    copy of DIR that the session's writes and deletes go to;
+ *              every file is flushed to disk as it is written
+ *   DIR.ready  DIR.new renamed once the session succeeded: complete, durable
+ *   DIR.bak    the previous DIR, kept as one backup generation
+ *
+ * Commit renames DIR.new to DIR.ready, DIR to DIR.bak and DIR.ready to DIR.
+ * savedata_recover() finishes or rolls back an interrupted commit: a stale
+ * DIR.new is discarded (DIR is untouched), a DIR.ready is moved into place,
+ * and a missing or damaged DIR is restored from DIR.bak. Real save directory
+ * names never contain '.', so these never appear in the guest's lists.
+ * -----------------------------------------------------------------------*/
+static SAVE_TLS const char* s_stage_path;   /* this thread's staging dir */
+static SAVE_TLS int s_stage_changed;        /* a write or delete reached it */
+
+/* Writes into the staging directory are what make a commit worth doing. A
+ * port that redirects a save's writes elsewhere (Haze's audio-settings
+ * transaction) leaves it unchanged, and the copy is then just discarded. */
+static void note_stage_write(const char* save_path)
+{
+    if (s_stage_path && !strcmp(save_path, s_stage_path)) s_stage_changed = 1;
+}
+
+typedef int (*save_file_fn)(const char* dir, const char* name, void* arg);
+
+/* Calls fn for each regular file directly in dir (save directories are
+ * flat). Returns -1 if dir cannot be listed, 1 if fn stopped early, else 0. */
+static int for_each_save_file(const char* dir, save_file_fn fn, void* arg)
+{
+#ifdef _WIN32
+    char search[1100];
+    snprintf(search, sizeof(search), "%s/*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(search, &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int rc = 0;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (fn(dir, fd.cFileName, arg) != 0) { rc = 1; break; }
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return rc;
+#else
+    DIR* dp = opendir(dir);
+    if (!dp) return -1;
+    int rc = 0;
+    struct dirent* de;
+    while ((de = readdir(dp)) != NULL) {
+        char full[1100];
+        HOST_STAT_T st;
+        snprintf(full, sizeof(full), "%s/%s", dir, de->d_name);
+        if (HOST_STAT(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (fn(dir, de->d_name, arg) != 0) { rc = 1; break; }
+    }
+    closedir(dp);
+    return rc;
+#endif
+}
+
+/* fclose after pushing the data to the disk. Returns 0 on success. */
+static int close_durable(FILE* fp)
+{
+    int failed = fflush(fp) != 0;
+    if (!failed && HOST_FSYNC(fp) != 0) failed = 1;
+    if (fclose(fp) != 0) failed = 1;
+    return failed ? -1 : 0;
+}
+
+static int copy_save_file(const char* dir, const char* name, void* arg)
+{
+    const char* to_dir = (const char*)arg;
+    char from[1100], to[1100];
+    snprintf(from, sizeof(from), "%s/%s", dir, name);
+    snprintf(to, sizeof(to), "%s/%s", to_dir, name);
+    FILE* in = fopen(from, "rb");
+    if (!in) return 1;
+    FILE* out = fopen(to, "wb");
+    if (!out) { fclose(in); return 1; }
+    char buf[65536];
+    size_t got;
+    int failed = 0;
+    while (!failed && (got = fread(buf, 1, sizeof(buf), in)) > 0)
+        failed = fwrite(buf, 1, got, out) != got;
+    if (ferror(in)) failed = 1;
+    fclose(in);
+    if (close_durable(out) != 0) failed = 1;
+    return failed;
+}
+
+static int remove_save_file(const char* dir, const char* name, void* arg)
+{
+    (void)arg;
+    char full[1100];
+    snprintf(full, sizeof(full), "%s/%s", dir, name);
+    remove(full);
+    return 0;
+}
+
+/* Delete a save directory and its files; a missing one is fine. */
+static int remove_save_dir(const char* dir)
+{
+    if (!dir_exists(dir)) return 0;
+    for_each_save_file(dir, remove_save_file, NULL);
+    return HOST_RMDIR(dir) == 0 || !dir_exists(dir) ? 0 : -1;
+}
+
+/* Rename a directory. Windows refuses while anything holds a file inside it
+ * open (an antivirus scan of the file just written, Explorer), so retry
+ * briefly. Returns 0 on success. */
+static int rename_save_dir(const char* from, const char* to)
+{
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 40; attempt++) {
+        if (MoveFileExA(from, to, MOVEFILE_WRITE_THROUGH)) return 0;
+        DWORD e = GetLastError();
+        if (e != ERROR_ACCESS_DENIED && e != ERROR_SHARING_VIOLATION) break;
+        Sleep(25);
+    }
+    return -1;
+#else
+    if (rename(from, to) != 0) return -1;
+    /* Make the rename itself durable. */
+    int fd = open(s_save_root, O_RDONLY);
+    if (fd >= 0) { fsync(fd); close(fd); }
+    return 0;
+#endif
+}
+
+static void save_sibling(char* out, size_t n, const char* save_path, const char* suffix)
+{
+    snprintf(out, n, "%s%s", save_path, suffix);
+}
+
+/* Finish or roll back an interrupted save of save_path (see above). */
+static void savedata_recover(const char* save_path)
+{
+    char stage[1100], ready[1100], backup[1100], damaged[1100];
+    save_sibling(stage, sizeof(stage), save_path, ".new");
+    save_sibling(ready, sizeof(ready), save_path, ".ready");
+    save_sibling(backup, sizeof(backup), save_path, ".bak");
+    save_sibling(damaged, sizeof(damaged), save_path, ".damaged");
+
+    if (dir_exists(stage) && s_stage_path != NULL && !strcmp(stage, s_stage_path))
+        return;   /* our own save in progress */
+    if (dir_exists(stage)) {
+        remove_save_dir(stage);
+        printf("[cellSaveData] discarded an unfinished save of '%s'; the previous save is kept\n", save_path);
+    }
+    if (dir_has_save(ready)) {
+        if (dir_has_save(save_path)) {
+            if (remove_save_dir(backup) != 0 || rename_save_dir(save_path, backup) != 0) return;
+        } else if (dir_exists(save_path)) {
+            remove_save_dir(damaged);
+            if (rename_save_dir(save_path, damaged) != 0) return;
+        }
+        if (rename_save_dir(ready, save_path) == 0)
+            printf("[cellSaveData] completed an interrupted save of '%s'\n", save_path);
+        return;
+    }
+    if (dir_exists(ready)) remove_save_dir(ready);   /* never a complete save */
+    if (!dir_has_save(save_path) && dir_has_save(backup)) {
+        if (dir_exists(save_path)) {
+            remove_save_dir(damaged);
+            if (rename_save_dir(save_path, damaged) != 0) return;
+        }
+        if (rename_save_dir(backup, save_path) == 0)
+            printf("[cellSaveData] '%s' was missing or damaged; restored the previous save\n", save_path);
+    }
+}
+
+/* Recover every save under the root, once, before the guest looks at any. */
+static void savedata_recover_all(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    char names[64][CELL_SAVEDATA_DIRNAME_SIZE + 16];
+    int n = 0;
+#ifdef _WIN32
+    char search[1100];
+    snprintf(search, sizeof(search), "%s/*", s_save_root);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(search, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.' &&
+            strchr(fd.cFileName, '.') && n < 64 && strlen(fd.cFileName) < sizeof(names[0]))
+            strcpy(names[n++], fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* dp = opendir(s_save_root);
+    if (!dp) return;
+    struct dirent* de;
+    while ((de = readdir(dp)) != NULL)
+        if (de->d_name[0] != '.' && strchr(de->d_name, '.') && n < 64 && strlen(de->d_name) < sizeof(names[0]))
+            strcpy(names[n++], de->d_name);
+    closedir(dp);
+#endif
+    for (int i = 0; i < n; i++) {
+        char* dot = strrchr(names[i], '.');
+        if (strcmp(dot, ".new") && strcmp(dot, ".ready") && strcmp(dot, ".bak")) continue;
+        *dot = 0;
+        char save_path[1024];
+        build_save_path(save_path, sizeof(save_path), names[i]);
+        savedata_recover(save_path);
+    }
+}
+
+/* Start a save session: a staging copy of save_path for its writes. */
+static int stage_begin(const char* save_path, char* stage, size_t n)
+{
+    save_sibling(stage, n, save_path, ".new");
+    remove_save_dir(stage);
+    ensure_dirs(stage);
+    if (!dir_exists(stage)) return -1;
+    if (dir_exists(save_path) && for_each_save_file(save_path, copy_save_file, stage) != 0) {
+        remove_save_dir(stage);
+        return -1;
+    }
+    s_stage_path = stage;
+    s_stage_changed = 0;
+    return 0;
+}
+
+static void stage_abort(const char* stage)
+{
+    s_stage_path = NULL;
+    remove_save_dir(stage);
+    printf("[cellSaveData] save failed; the previous save is kept\n");
+}
+
+/* Publish a successful session's staging copy as the save. */
+static s32 stage_commit(const char* save_path, const char* stage)
+{
+    char ready[1100], backup[1100];
+    save_sibling(ready, sizeof(ready), save_path, ".ready");
+    save_sibling(backup, sizeof(backup), save_path, ".bak");
+    s_stage_path = NULL;
+    if (!s_stage_changed) {
+        remove_save_dir(stage);
+        return CELL_OK;
+    }
+    if (!dir_has_save(stage)) {
+        /* A save the title made without system parameters stays in place
+         * of nothing: publishing it would replace a real save with a
+         * directory savedata_recover() treats as damaged. */
+        if (dir_has_save(save_path)) {
+            remove_save_dir(stage);
+            printf("[cellSaveData] save of '%s' wrote no PARAM.SFO; the previous save is kept\n", save_path);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        }
+    }
+    remove_save_dir(ready);
+    if (rename_save_dir(stage, ready) != 0) {
+        remove_save_dir(stage);
+        printf("[cellSaveData] could not publish the save of '%s'; the previous save is kept\n", save_path);
+        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    }
+    if (dir_has_save(save_path)) {
+        if (remove_save_dir(backup) == 0 && rename_save_dir(save_path, backup) == 0 &&
+            rename_save_dir(ready, save_path) == 0)
+            return CELL_OK;
+    } else if (!dir_exists(save_path) && rename_save_dir(ready, save_path) == 0) {
+        return CELL_OK;
+    }
+    savedata_recover(save_path);   /* finishes the move if it can */
+    if (dir_has_save(save_path) && !dir_exists(ready)) return CELL_OK;
+    printf("[cellSaveData] could not move the save of '%s' into place; it is kept as '%s'\n", save_path, ready);
+    return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
 }
 
 
@@ -451,6 +738,7 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
     u32 count = 0;
 
     ensure_dirs(s_save_root);
+    savedata_recover_all();
 
 #ifdef _WIN32
     {
@@ -468,8 +756,8 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
         do {
             if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
                 continue;
-            if (fd.cFileName[0] == '.')
-                continue;
+            if (fd.cFileName[0] == '.' || strchr(fd.cFileName, '.'))
+                continue;   /* also DIR.new/.ready/.bak: never a save name */
             if (prefix && prefix[0] && strncmp(fd.cFileName, prefix, strlen(prefix)) != 0)
                 continue;
             if (count < max && dirList) {
@@ -490,8 +778,8 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
 
         struct dirent* de;
         while ((de = readdir(dp)) != NULL) {
-            if (de->d_name[0] == '.')
-                continue;
+            if (de->d_name[0] == '.' || strchr(de->d_name, '.'))
+                continue;   /* also DIR.new/.ready/.bak: never a save name */
             /* Check it's a directory */
             char full[1024];
             snprintf(full, sizeof(full), "%s/%s", s_save_root, de->d_name);
@@ -563,7 +851,7 @@ static void pfd_add(const char* save_path, const char* name)
     char path[1024];
     pfd_path(save_path, path, sizeof(path));
     FILE* fp = fopen(path, "ab");
-    if (fp) { fprintf(fp, "%s\n", name); fclose(fp); }
+    if (fp) { fprintf(fp, "%s\n", name); close_durable(fp); }
 }
 
 static u32 savedata_file_type(const char* save_path, const char* name)
@@ -734,7 +1022,8 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
         size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
         int failed = wrote != write_size;
-        if (fclose(fp) != 0) failed = 1;
+        if (close_durable(fp) != 0) failed = 1;
+        note_stage_write(save_path);
         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
             pfd_add(save_path, name);
         return failed ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : (s32)wrote;
@@ -742,6 +1031,7 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
 
     case CELL_SAVEDATA_FILEOP_DELETE:
         remove(file_path);
+        note_stage_write(save_path);
         return 0;
 
     default:
@@ -772,7 +1062,8 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
     fprintf(fp, "DETAIL=%s\n", param->detail);
     fprintf(fp, "ATTRIBUTE=%u\n", param->attribute);
     fprintf(fp, "LIST_PARAM=%s\n", param->listParam);
-    fclose(fp);
+    close_durable(fp);
+    note_stage_write(save_path);
 }
 
 /* Read simplified PARAM.SFO */
@@ -825,6 +1116,8 @@ static s32 savedata_execute(const char* dirName, int is_save,
 
     char save_path[1024];
     build_save_path(save_path, sizeof(save_path), dirName);
+    savedata_recover_all();
+    savedata_recover(save_path);
 
     int is_new = !dir_has_save(save_path);
 
@@ -911,13 +1204,24 @@ static s32 savedata_execute(const char* dirName, int is_save,
         return CELL_SAVEDATA_ERROR_CBRESULT;
     }
 
+    /* A save's writes go to a staging copy, published whole at the end. */
+    const char* io_path = save_path;
+    char stage_path[1100];
+    if (is_save) {
+        if (stage_begin(save_path, stage_path, sizeof(stage_path)) != 0) {
+            printf("[cellSaveData] cannot stage the save of '%s'\n", save_path);
+            free(fileList);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+        }
+        io_path = stage_path;
+    }
+
     /* Write PARAM.SFO if stat set provided params and we're saving */
     if (is_save && statSet.setParam) {
-        ensure_dirs(save_path);
         CellSaveDataSystemFileParam params;
         memcpy(&params, statSet.setParam, sizeof(params));
         params.attribute = ps3_bswap32(params.attribute);
-        write_param_sfo(save_path, &params);
+        write_param_sfo(io_path, &params);
     }
 
     /* Each NEXT callback requests one operation. LAST ends the sequence;
@@ -929,12 +1233,16 @@ static s32 savedata_execute(const char* dirName, int is_save,
             cbResult.result = dispatch_func_file((u32)(uintptr_t)funcFile,
                                                  &callback_userdata, exc_size, &fileSet);
             if (cbResult.result != CELL_SAVEDATA_CBRESULT_OK_NEXT) break;
-            s32 exc = process_file_op(save_path, &fileSet);
+            s32 exc = process_file_op(io_path, &fileSet);
             printf("[cellSaveData] file op=%u type=%u name='%s' off=%u size=%u buf=%u -> %d\n",
                    fileSet.fileOperation, fileSet.fileType,
                    fileSet.fileName ? fileSet.fileName : "", fileSet.fileOffset,
                    fileSet.fileSize, fileSet.fileBufSize, exc);
-            if (exc < 0) { free(fileList); return exc; }
+            if (exc < 0) {
+                if (is_save) stage_abort(stage_path);
+                free(fileList);
+                return exc;
+            }
             exc_size = (u32)exc;
         }
     }
@@ -942,9 +1250,14 @@ static s32 savedata_execute(const char* dirName, int is_save,
     free(fileList);
 
     if (cbResult.result < 0) {
+        if (is_save) stage_abort(stage_path);
         if (cbResult.result == CELL_SAVEDATA_CBRESULT_ERR_NODATA)
             return CELL_SAVEDATA_ERROR_NODATA;
         return CELL_SAVEDATA_ERROR_CBRESULT;
+    }
+    if (is_save) {
+        s32 committed = stage_commit(save_path, stage_path);
+        if (committed != CELL_OK) return committed;
     }
 
     printf("[cellSaveData] %s complete for '%s'\n",
