@@ -296,6 +296,7 @@ static int ld_vertex_cache_enabled(void)
 #include "rsx_graphics_settings.h"
 #include "rsx_postprocess.h"
 #include "rsx_present_scale.h"
+#include "rsx_near_layer.h"
 #include "rsx_adapter_select.h"
 static rsx_render_resolution g_ld_resolution;
 static u32 g_ld_reference_w, g_ld_reference_h;
@@ -320,12 +321,20 @@ static ID3D12Resource* g_ld_present_stage;
 static u32 g_ld_present_stage_w, g_ld_present_stage_h;
 static u32 g_ld_swap_w, g_ld_swap_h;
 static volatile LONG g_ld_aspect_stretch;
+/* Clip x/y multiplier for near-layer draws (rsx_near_layer.h), as float bits;
+ * 1.0 leaves them alone. */
+static volatile LONG g_ld_near_layer_scale = 0x3F800000;
 static BOOL g_ld_fullscreen_state;
 static int g_ld_fullscreen_requested;
 static HWND g_ld_display_hwnd;
 static int g_ld_display_focused;
 void rsx_live_draw_set_shadow_reference(u32 size) { g_ld_shadow_reference=size; }
 void rsx_live_draw_set_aspect_stretch(int stretch) { InterlockedExchange(&g_ld_aspect_stretch,stretch ? 1 : 0); }
+void rsx_live_draw_set_near_layer_scale(float scale)
+{
+    LONG bits; if (!(scale > 0.0f) || !isfinite(scale)) scale = 1.0f;
+    memcpy(&bits, &scale, sizeof bits); InterlockedExchange(&g_ld_near_layer_scale, bits);
+}
 void rsx_live_draw_content_rect(u32 out_w, u32 out_h, u32 rect[4])
 {
     const u32 content_w=g_ld_resolution.guest_w ? g_ld_resolution.guest_w : 1280u;
@@ -11877,6 +11886,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r,
         xf[4] = (vp.translate[0] - W * 0.5f) / (W * 0.5f);
         xf[5] = -((vp.translate[1] - H * 0.5f) / (H * 0.5f));
         xf[6] = vp.translate[2];
+        LONG near_bits = g_ld_near_layer_scale; float near_scale;
+        memcpy(&near_scale, &near_bits, sizeof near_scale);
+        rsx_near_layer_apply(xf, vp.scale[2], vp.translate[2], near_scale);
     }
     u8* cbdst = g.cb_mapped + g.cb_used;
     memcpy(cbdst, g.rsx.constants, RSX_DSP_NUM_CONSTANTS * 16);

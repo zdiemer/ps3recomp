@@ -257,6 +257,8 @@ jobs:
           # 16:10, ultrawide, portrait and odd scanout sizes.
           ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_present_rect libs/video/tests/test_present_rect.c
           /tmp/test_present_rect
+          ${{ matrix.compiler == 'clang' && 'clang' || 'gcc' }} -std=gnu17 -Wall -Wextra -I include -I libs/video -o /tmp/test_near_layer libs/video/tests/test_near_layer.c
+          /tmp/test_near_layer
           # The fragment-program decoder on its own: the word swap, source
           # swizzles and types, the dest mask, inline constants, which
           # register file the colour export comes from, and how many
