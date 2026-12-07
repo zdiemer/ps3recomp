@@ -59,6 +59,9 @@ void rsx_live_draw_set_shadow_reference(u32 size);
 /* Presentation aspect policy (live): 0 keeps the game's aspect ratio inside
  * the window with black bars, 1 stretches the image to the whole window. */
 void rsx_live_draw_set_aspect_stretch(int stretch);
+/* Clip x/y multiplier for draws in the near depth layer (rsx_near_layer.h);
+ * 1.0 (the default) leaves them alone. Takes effect on the next draw. */
+void rsx_live_draw_set_near_layer_scale(float scale);
 /* The window area (x, y, width, height) the game image occupies in an
  * out_w x out_h client area under the current policy. */
 void rsx_live_draw_content_rect(u32 out_w, u32 out_h, u32 rect[4]);
