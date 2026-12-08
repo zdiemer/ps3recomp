@@ -47,21 +47,26 @@ __m128 __vectorcall spu_float_native2_csflt_ps(__m128 a,int scale);
 static inline int spu_float_native_tier2(void) {
     return __atomic_load_n(&g_spu_float_native,__ATOMIC_RELAXED)==2;
 }
+/* The AVX-512 kernels only while that tier is active, the AVX2/FMA kernels
+ * otherwise. A caller can still be mid-operation after the mode drops to 0
+ * (runtime control, validation latch) or call these directly; every CPU that
+ * enabled a tier has AVX2/FMA, while an AVX2-only CPU must never reach the
+ * AVX-512 kernels. */
 static inline u128 spu_float_native_add(u128 a,u128 b) {
     const __m128 x=_mm_loadu_ps(a._f32),y=_mm_loadu_ps(b._f32);
-    u128 r; _mm_storeu_ps(r._f32,spu_float_native_tier2() ? spu_float_native2_add_ps(x,y) : spu_float_native_add_ps(x,y)); return r;
+    u128 r; _mm_storeu_ps(r._f32,spu_float_native_active() ? spu_float_native_add_ps(x,y) : spu_float_native2_add_ps(x,y)); return r;
 }
 static inline u128 spu_float_native_mul(u128 a,u128 b) {
     const __m128 x=_mm_loadu_ps(a._f32),y=_mm_loadu_ps(b._f32);
-    u128 r; _mm_storeu_ps(r._f32,spu_float_native_tier2() ? spu_float_native2_mul_ps(x,y) : spu_float_native_mul_ps(x,y)); return r;
+    u128 r; _mm_storeu_ps(r._f32,spu_float_native_active() ? spu_float_native_mul_ps(x,y) : spu_float_native2_mul_ps(x,y)); return r;
 }
 static inline u128 spu_float_native_madd(u128 a,u128 b,u128 c) {
     const __m128 x=_mm_loadu_ps(a._f32),y=_mm_loadu_ps(b._f32),z=_mm_loadu_ps(c._f32);
-    u128 r; _mm_storeu_ps(r._f32,spu_float_native_tier2() ? spu_float_native2_madd_ps(x,y,z) : spu_float_native_madd_ps(x,y,z)); return r;
+    u128 r; _mm_storeu_ps(r._f32,spu_float_native_active() ? spu_float_native_madd_ps(x,y,z) : spu_float_native2_madd_ps(x,y,z)); return r;
 }
 static inline u128 spu_float_native_csflt(u128 a,int scale) {
     const __m128 x=_mm_loadu_ps(a._f32);
-    u128 r; _mm_storeu_ps(r._f32,spu_float_native_tier2() ? spu_float_native2_csflt_ps(x,scale) : spu_float_native_csflt_ps(x,scale)); return r;
+    u128 r; _mm_storeu_ps(r._f32,spu_float_native_active() ? spu_float_native_csflt_ps(x,scale) : spu_float_native2_csflt_ps(x,scale)); return r;
 }
 #else
 u128 spu_float_native_add(u128 a,u128 b);
