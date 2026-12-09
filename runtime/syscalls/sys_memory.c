@@ -23,9 +23,16 @@ uint32_t g_sys_mem_bump_ptr = 0;
 /* Guest window handed out by sys_memory_allocate / sys_mmapper.
  * 0x40000000+ matches where the real lv2 places these allocations (verified
  * against an RPCS3 boot log of Yakuza: Dead Souls); the window is outside
- * the pre-committed main region, so pages are committed on demand. */
+ * the pre-committed main region, so pages are committed on demand.
+ *
+ * 512 MB, not 256: the window is only address space, and live allocations
+ * plus container reservations can exceed 256 MB. Haze 01.36 keeps a 192 MB
+ * GCM heap, a 20 MB container and a 52 MB container it maps for the RSX; with
+ * a 256 MB window the last allocation failed, the title mapped address 0 and
+ * later copied a file through an unset pointer into its own code. Nothing in
+ * the runtime places fixed guest structures in 0x50000000..0x60000000. */
 #define SYS_MEM_ALLOC_BASE  0x40000000u
-#define SYS_MEM_ALLOC_END   0x50000000u
+#define SYS_MEM_ALLOC_END   0x60000000u
 
 static uint32_t s_total_allocated = 0;
 
@@ -102,14 +109,17 @@ static int64_t memory_allocate(uint64_t size64, uint32_t cid, uint64_t flags,
         }
     }
     uint32_t addr = memory_find_range(size, alignment);
-    if (!addr) {
-        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
-    }
     int slot = -1;
-    for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i)
+    for (int i = 0; addr && i < SYS_MEMORY_ALLOC_MAX; ++i)
         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
-    if (slot < 0 || vm_commit(addr, size) != CELL_OK) {
-        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+    if (!addr || slot < 0 || vm_commit(addr, size) != CELL_OK) {
+        bump_unlock();
+        /* Titles often ignore the error and use the unwritten address, so
+         * name the failure here rather than at the later wild access. */
+        fprintf(stderr, "[sys_memory] allocate size=0x%X container=%u flags=0x%llX FAILED"
+                " (%s)\n", size, cid, (unsigned long long)flags,
+                !addr ? "address window full" : slot < 0 ? "allocation table full" : "commit failed");
+        return (int64_t)(int32_t)CELL_ENOMEM;
     }
     sys_mem_alloc_info* allocation = &g_sys_mem_allocs[slot];
     allocation->addr = addr; allocation->size = size;
