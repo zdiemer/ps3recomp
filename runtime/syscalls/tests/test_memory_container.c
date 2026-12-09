@@ -85,6 +85,22 @@ int main(void)
     ctx.gpr[3] = 0x10000; ctx.gpr[4] = cid;
     ctx.gpr[5] = SYS_MEMORY_PAGE_SIZE_64K; ctx.gpr[6] = 0x10010;
     assert(sys_memory_allocate_from_container(&ctx) == (int64_t)(int32_t)CELL_ESRCH);
+    /* Haze 01.36 holds more than 256 MB of live 1 MB-page allocations: a
+     * 192 MB GCM heap plus 20 MB and 52 MB containers. All must fit. */
+    {
+        static const u32 sizes[] = {0x100000, 0xC000000, 0x1400000, 0x3400000};
+        u32 addrs[4];
+        for (int i = 0; i < 4; ++i) {
+            ctx.gpr[3] = sizes[i]; ctx.gpr[4] = SYS_MEMORY_PAGE_SIZE_1M; ctx.gpr[5] = 0x10018;
+            assert(sys_memory_allocate(&ctx) == CELL_OK);
+            addrs[i] = read_be32(0x10018);
+            assert(addrs[i] >= SYS_MEM_ALLOC_BASE && addrs[i] + sizes[i] <= SYS_MEM_ALLOC_END);
+        }
+        for (int i = 0; i < 4; ++i) {
+            ctx.gpr[3] = addrs[i];
+            assert(sys_memory_free(&ctx) == CELL_OK);
+        }
+    }
     vm_shutdown();
     puts("Memory-container allocation and lifetime checks passed");
     return 0;
