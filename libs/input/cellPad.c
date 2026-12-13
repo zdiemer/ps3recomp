@@ -74,6 +74,8 @@ typedef struct {
     u8   press_square;
     u8   press_l1;
     u8   press_r1;
+    /* SIXAXIS accelerometer X/Y/Z and gyro, 10-bit; 0 = report at rest */
+    u16  sensor_x, sensor_y, sensor_z, sensor_g;
 } PadHostState;
 
 static int           s_pad_initialized = 0;
@@ -480,6 +482,8 @@ static void pad_poll_backend(void)
             hs->analog_lx = input.lx; hs->analog_ly = input.ly;
             hs->analog_rx = input.rx; hs->analog_ry = input.ry;
             hs->trigger_l2 = input.l2; hs->trigger_r2 = input.r2;
+            hs->sensor_x = input.sensor_x; hs->sensor_y = input.sensor_y;
+            hs->sensor_z = input.sensor_z; hs->sensor_g = input.sensor_g;
         }
     }
 }
@@ -855,11 +859,12 @@ skip_inject: ;
 
     /* Sensor data (only meaningful if SENSOR_ON) */
     if (setting & CELL_PAD_SETTING_SENSOR_ON) {
-        /* Default sensor values: accelerometer at rest (512 = 1g center) */
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = 512;
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = 399; /* gravity */
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = 512;
-        data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = 512;
+        /* A pad lying flat reads 512 on each axis except Y, which carries
+         * gravity (399). A zero host value means no motion source. */
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_X] = hs->sensor_x ? hs->sensor_x : 512;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Y] = hs->sensor_y ? hs->sensor_y : 399;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_Z] = hs->sensor_z ? hs->sensor_z : 512;
+        data->button[CELL_PAD_BTN_OFFSET_SENSOR_G] = hs->sensor_g ? hs->sensor_g : 512;
     }
     }  /* end connected block */
 
@@ -1103,6 +1108,35 @@ s32 cellPadSetPressMode(u32 port_no, u32 mode)
         s_port_setting[port_no] |= CELL_PAD_SETTING_PRESS_ON;
     else
         s_port_setting[port_no] &= ~(u32)CELL_PAD_SETTING_PRESS_ON;
+    return CELL_OK;
+}
+
+/* cellPadInfoSensorMode (NID 0x78200559) / cellPadSetSensorMode (NID 0xBE5BE3BA)
+ *
+ * Sensor mode appends the SIXAXIS accelerometer and gyro words to CellPadData.
+ * The virtual pad advertises CELL_PAD_CAPABILITY_SENSOR_MODE, so these agree
+ * with that claim. Unresolved, Info faked CELL_OK (0, "unsupported"): Haze then
+ * never enabled sensors and its shake prompts (put out fire, throw back a
+ * grenade) could not be completed. */
+s32 cellPadInfoSensorMode(u32 port_no)
+{
+    if (!s_pad_initialized)
+        return CELL_PAD_ERROR_NOT_OPENED;
+    if (port_no >= CELL_PAD_MAX_PORT_NUM)
+        return CELL_PAD_ERROR_INVALID_PARAMETER;
+    return 1;                                  /* supported */
+}
+
+s32 cellPadSetSensorMode(u32 port_no, u32 mode)
+{
+    if (!s_pad_initialized)
+        return CELL_PAD_ERROR_NOT_OPENED;
+    if (port_no >= CELL_PAD_MAX_PORT_NUM)
+        return CELL_PAD_ERROR_INVALID_PARAMETER;
+    if (mode)
+        s_port_setting[port_no] |= CELL_PAD_SETTING_SENSOR_ON;
+    else
+        s_port_setting[port_no] &= ~(u32)CELL_PAD_SETTING_SENSOR_ON;
     return CELL_OK;
 }
 
