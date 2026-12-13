@@ -187,6 +187,8 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info);
 s32 cellPadSetPortSetting(u32 port_no, u32 port_setting);
 s32 cellPadInfoPressMode(u32 port_no);
 s32 cellPadSetPressMode(u32 port_no, u32 mode);
+s32 cellPadInfoSensorMode(u32 port_no);
+s32 cellPadSetSensorMode(u32 port_no, u32 mode);
 
 /* NID: 0x578E3C98 */
 s32 cellPadGetCapabilityInfo(u32 port_no, CellPadCapabilityInfo* info);
@@ -207,6 +209,9 @@ typedef struct CellPadHostInput {
     u16 buttons;
     u8 lx, ly, rx, ry;
     u8 l2, r2;
+    /* SIXAXIS words reported in sensor mode (10-bit, CELL_PAD_BTN_OFFSET_SENSOR_*).
+     * Zero reports that axis at rest, so a callback without motion leaves them. */
+    u16 sensor_x, sensor_y, sensor_z, sensor_g;
 } CellPadHostInput;
 typedef int (*CellPadHostInputCallback)(u32 port, CellPadHostInput* input, void* user);
 void cellPad_set_host_input_callback(CellPadHostInputCallback callback, void* user);

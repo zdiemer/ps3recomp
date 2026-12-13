@@ -19,10 +19,12 @@ static int callback(u32 port, CellPadHostInput* input, void* user)
     if (active) {
         input->buttons=CELL_PAD_CTRL_R1|CELL_PAD_CTRL_CROSS|CELL_PAD_CTRL_START;
         input->lx=11; input->ly=242; input->rx=213; input->ry=19;
+        input->sensor_x=900; input->sensor_y=120; input->sensor_z=700; input->sensor_g=300;
     }
     return 1;
 }
 static u16 word(unsigned index) { return vm_read16(0x100+4+index*2); }
+static s32 expected_len=CELL_PAD_LEN_CHANGE_PRESS_ON;
 static void read_packet(void)
 {
     /* GetTickCount64 can retain the same value across a 10 ms sleep. Wait
@@ -31,7 +33,7 @@ static void read_packet(void)
     const unsigned long long begin=pad_now_ms();
     do { Sleep(1); } while (pad_now_ms()-begin<PAD_POLL_INTERVAL_MS);
     assert(cellPadGetData(0,(CellPadData*)(uintptr_t)0x100)==CELL_OK);
-    assert(vm_read32(0x100)==CELL_PAD_LEN_CHANGE_PRESS_ON);
+    assert(vm_read32(0x100)==(u32)expected_len);
 }
 int main(void)
 {
@@ -51,7 +53,20 @@ int main(void)
     assert(word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y)==19);
     assert(word(CELL_PAD_BTN_OFFSET_PRESS_R1)==255);
     assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==255);
+    /* Sensor mode: Haze checks Info before enabling it, then reads the words. */
+    assert(cellPadInfoSensorMode(0)==1);
+    assert(cellPadSetSensorMode(0,1)==CELL_OK);
+    expected_len=CELL_PAD_LEN_CHANGE_SENSOR_ON;
+    read_packet();
+    assert(word(CELL_PAD_BTN_OFFSET_SENSOR_X)==900 && word(CELL_PAD_BTN_OFFSET_SENSOR_Y)==120);
+    assert(word(CELL_PAD_BTN_OFFSET_SENSOR_Z)==700 && word(CELL_PAD_BTN_OFFSET_SENSOR_G)==300);
+    assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==255);
     active=0;
+    read_packet();
+    assert(word(CELL_PAD_BTN_OFFSET_SENSOR_X)==512 && word(CELL_PAD_BTN_OFFSET_SENSOR_Y)==399);
+    assert(word(CELL_PAD_BTN_OFFSET_SENSOR_Z)==512 && word(CELL_PAD_BTN_OFFSET_SENSOR_G)==512);
+    assert(cellPadSetSensorMode(0,0)==CELL_OK);
+    expected_len=CELL_PAD_LEN_CHANGE_PRESS_ON;
     read_packet();
     assert(!word(CELL_PAD_BTN_OFFSET_DIGITAL1) && !word(CELL_PAD_BTN_OFFSET_DIGITAL2));
     assert(word(CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X)==128);
@@ -71,5 +86,5 @@ int main(void)
     assert(cellPadEnd()==CELL_OK);
     assert(remove(path)==0);
     free(vm_base);
-    puts("Host input override, guest packet, pressure and bounded analog input checks passed.");
+    puts("Host input override, guest packet, pressure, sensor and bounded analog input checks passed.");
 }
